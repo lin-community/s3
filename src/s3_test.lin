@@ -863,6 +863,376 @@ fun TestS3TruncatedResponsesReturnError(t: ^testing.Test) {
 	t.Equal(accepted, 2)
 }
 
+@When(BuildTarget.HAS_NET)
+fun MockReadHttpRequest(conn: net.TcpStream) -> struct(String, List[U8]) ! String {
+	var buf: List[U8] = []
+	var sep: I64 = -1
+	var reqHead = ""
+	var bodyLen: I64 = 0
+	for {
+		sep = FindCrlfCrlfBytes(buf, 0)
+		if sep >= 0 {
+			reqHead = SliceBytesToString(buf, 0, sep)
+			let parsed = try http.ParseRequest(reqHead + "\r\n\r\n")
+			let lower = LowercaseHeaders(parsed.headers)
+			bodyLen = ParseI64Strict(lower.GetOr("content-length", "")) ?? 0
+			if buf.Len() >= sep + 4 + bodyLen { break }
+		}
+		match conn.Recv(16384) {
+			.Ok(ch) => {
+				if ch.Len() == 0 { return .Err("s3 test: unexpected EOF reading request") }
+				AppendStringBytes(buf, ch)
+			}
+			.Err(e) => return .Err(e)
+		}
+	}
+	let body = SliceBytesToList(buf, sep + 4, sep + 4 + bodyLen)
+	.Ok(.(reqHead, body))
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestTakePooledConnSwapRemoveReturnsMatchedEntry(t: ^testing.Test) {
+	var l1 = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener 1 failed: " + e)
+			return
+		}
+	}
+	var l2 = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener 2 failed: " + e)
+			return
+		}
+	}
+	let clientA = match net.TcpStream.Connect("127.0.0.1", l1.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect A failed: " + e)
+			return
+		}
+	}
+	var peerA = match l1.Accept() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("accept A failed: " + e)
+			return
+		}
+	}
+	let clientB = match net.TcpStream.Connect("127.0.0.1", l2.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect B failed: " + e)
+			return
+		}
+	}
+	var peerB = match l2.Accept() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("accept B failed: " + e)
+			return
+		}
+	}
+
+	let cfg = S3Config.Minio("http://127.0.0.1:9000", "ak", "sk")
+	var client = S3Client.New(cfg)
+	let leftA: List[U8] = []
+	let leftB: List[U8] = []
+	client.pool.Push(PooledTcpConn{
+		host: "a.local"
+		port: 1001
+		conn: clientA
+		leftover: leftA
+	})
+	client.pool.Push(PooledTcpConn{
+		host: "b.local"
+		port: 1002
+		conn: clientB
+		leftover: leftB
+	})
+
+	// Taking the non-last entry must return that exact entry and leave the other in the pool.
+	match client.TakePooledConn("a.local", 1001) {
+		.Some(entry) => {
+			t.Equal(entry.host, "a.local")
+			t.Equal(entry.port, 1001)
+			t.Equal(client.pool.Len(), 1)
+			t.Equal(client.pool[0].host, "b.local")
+			t.Equal(client.pool[0].port, 1002)
+			var matchedConn = entry.conn
+			matchedConn.Close()
+		}
+		.None => t.Fail("expected to take pooled connection for a.local")
+	}
+
+	client.Close()
+	peerA.Close()
+	peerB.Close()
+	l1.Close()
+	l2.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestInvalidContentLengthResponsesRejected(t: ^testing.Test) {
+	let badResponses: List[String] = ["HTTP/1.1 200 OK\r\nContent-Length: abc\r\nConnection: close\r\n\r\nhello", "HTTP/1.1 200 OK\r\nContent-Length: -5\r\nConnection: close\r\n\r\nhello", "HTTP/1.1 200 OK\r\nContent-Length: 5x\r\nConnection: close\r\n\r\nhello", "HTTP/1.1 200 OK\r\nContent-Length: \r\nConnection: close\r\n\r\nhello", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhello", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\ncontent-length: 6\r\nConnection: close\r\n\r\nhello", "HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\nConnection: close\r\n\r\nhello"]
+	let goodResponses: List[String] = ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello", "HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\nConnection: close\r\n\r\nhello"]
+	let total = badResponses.Len() + goodResponses.Len()
+
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		var idx: I64 = 0
+		for idx < total {
+			match listener.Accept() {
+				.Ok(c) => {
+					var conn = c
+					conn.SetReadTimeoutMs(2000)
+					match MockReadHttpRequest(conn) {
+						.Ok(_) => {}
+						.Err(_) => {
+							conn.Close()
+							idx += 1
+							continue
+						}
+					}
+					let raw = if idx < badResponses.Len() { badResponses[idx] } else { goodResponses[idx - badResponses.Len()] }
+					_ = SendAllTcp(conn, raw)
+					conn.Close()
+				}
+				.Err(_) => {}
+			}
+			idx += 1
+		}
+		total
+	}
+
+	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AK_CL", "SECRET_CL")
+	let client = S3Client.New(cfg).WithTimeoutMs(2000).WithKeepAlive(false)
+
+	var bi: I64 = 0
+	for bi < badResponses.Len() {
+		let label = badResponses[bi]
+		match client.GetObjectBytes("bkt", "bad-" + I64ToString(bi)) {
+			.Ok(_) => t.Fail("expected invalid Content-Length response to fail: " + label)
+			.Err(e) => {
+				t.Assert(e.Contains("Content-Length"), "expected explicit Content-Length error, got: " + e)
+				if bi == 1 {
+					t.Assert(e.Contains("negative"), "expected negative Content-Length error, got: " + e)
+				}
+				if bi >= 4 {
+					t.Assert(e.Contains("conflicting") || e.Contains("invalid"), "expected duplicate/conflict error, got: " + e)
+				}
+			}
+		}
+		bi += 1
+	}
+	var gi: I64 = 0
+	for gi < goodResponses.Len() {
+		match client.GetObjectBytes("bkt", "good-" + I64ToString(gi)) {
+			.Ok(out) => t.Equal(BytesToString(out.body), "hello")
+			.Err(e) => t.Fail("expected valid Content-Length response to succeed, got: " + e)
+		}
+		gi += 1
+	}
+	client.Close()
+	let accepted = srvTask.Join()
+	listener.Close()
+	t.Equal(accepted, total)
+}
+
+@When(BuildTarget.HAS_NET)
+fun VerifyReusedConnNonIdempotentNoReplay(t: ^testing.Test, method: String) -> Bool {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return false
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		var conn = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => {
+				return -1
+			}
+		}
+		conn.SetReadTimeoutMs(3000)
+		// Seed request establishes the pooled keep-alive connection.
+		match MockReadHttpRequest(conn) {
+			.Ok(_) => {}
+			.Err(_) => {
+				conn.Close()
+				return -1
+			}
+		}
+		_ = SendAllTcp(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+		// Reused-connection request is received by the server, then the connection dies.
+		match MockReadHttpRequest(conn) {
+			.Ok(req) => {
+				if !req.0.StartsWith(method + " ") {
+					conn.Close()
+					return -2
+				}
+			}
+			.Err(_) => {
+				conn.Close()
+				return -1
+			}
+		}
+		conn.Close()
+		// Any transparent replay would arrive on a new connection before our probe.
+		var probeConn = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => {
+				return 0
+			}
+		}
+		probeConn.SetReadTimeoutMs(600)
+		var replaySeen: I64 = 0
+		match probeConn.Recv(4096) {
+			.Ok(ch) => {
+				if ch.Len() > 0 {
+					replaySeen = 1
+				}
+			}
+			.Err(_) => {}
+		}
+		probeConn.Close()
+		replaySeen
+	}
+
+	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AK_REUSE", "SECRET_REUSE")
+	let client = S3Client.New(cfg).WithTimeoutMs(1500).WithKeepAlive(true)
+	let emptyQ: List[QueryParam] = []
+	let emptyH: Map[String, String] = [:]
+	match client.DoSignedRequest("GET", "bkt", "seed.txt", emptyQ, emptyH, "") {
+		.Ok(resp) => {
+			if resp.status != 200 {
+				t.Fail("seed GET failed with status " + I64ToString(resp.status))
+			}
+		}
+		.Err(e) => t.Fail("seed GET failed: " + e)
+	}
+
+	let failed = if method == "POST" {
+		match client.DoSignedRequest("POST", "bkt", "obj.txt", emptyQ, emptyH, "payload") {
+			.Ok(_) => false
+			.Err(_) => true
+		}
+	} else {
+		match client.PutObject("bkt", "obj.txt", "payload", "text/plain") {
+			.Ok(_) => false
+			.Err(_) => true
+		}
+	}
+	t.Assert(failed, "expected reused-connection failure for " + method + " to return an error without replay")
+
+	// Unblock the probe accept if the client correctly did not reconnect.
+	if let .Ok(probeConnOpt) = net.TcpStream.Connect("127.0.0.1", port) {
+		var probe = probeConnOpt
+		probe.Close()
+	}
+	let replaySeen = srvTask.Join()
+	t.Equal(replaySeen, 0 as I64)
+	client.Close()
+	listener.Close()
+	replaySeen == 0
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestReusedConnFailureDoesNotReplayNonIdempotent(t: ^testing.Test) {
+	if !VerifyReusedConnNonIdempotentNoReplay(t, "POST") { return }
+	_ = VerifyReusedConnNonIdempotentNoReplay(t, "PUT")
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestReusedConnReadFailureRetriesSafeGet(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		var conn = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => {
+				return -1
+			}
+		}
+		conn.SetReadTimeoutMs(3000)
+		match MockReadHttpRequest(conn) {
+			.Ok(_) => {}
+			.Err(_) => {
+				conn.Close()
+				return -1
+			}
+		}
+		_ = SendAllTcp(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+		match MockReadHttpRequest(conn) {
+			.Ok(_) => {}
+			.Err(_) => {
+				conn.Close()
+				return -1
+			}
+		}
+		conn.Close()
+
+		var retryConn = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => {
+				return -2
+			}
+		}
+		retryConn.SetReadTimeoutMs(3000)
+		match MockReadHttpRequest(retryConn) {
+			.Ok(_) => {}
+			.Err(_) => {
+				retryConn.Close()
+				return -1
+			}
+		}
+		_ = SendAllTcp(retryConn, "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nretried")
+		retryConn.Close()
+		2
+	}
+
+	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AK_RETRY", "SECRET_RETRY")
+	let client = S3Client.New(cfg).WithTimeoutMs(1500).WithKeepAlive(true)
+	let emptyQ: List[QueryParam] = []
+	let emptyH: Map[String, String] = [:]
+	match client.DoSignedRequest("GET", "bkt", "seed.txt", emptyQ, emptyH, "") {
+		.Ok(resp) => {
+			if resp.status != 200 {
+				t.Fail("seed GET failed with status " + I64ToString(resp.status))
+			}
+		}
+		.Err(e) => t.Fail("seed GET failed: " + e)
+	}
+	match client.GetObject("bkt", "obj.txt") {
+		.Ok(obj) => t.Equal(obj.body, "retried")
+		.Err(e) => t.Fail("expected safe GET retry on fresh connection to succeed, got: " + e)
+	}
+	client.Close()
+	let accepted = srvTask.Join()
+	listener.Close()
+	t.Equal(accepted, 2 as I64)
+}
+
 @Bench
 fun BenchS3LargeObjectChunkedDecode1MB(b: ^testing.Bench) {
 	// 16 x 64 KiB chunks = 1 MiB chunked HTTP body.
