@@ -864,6 +864,31 @@ fun TestS3TruncatedResponsesReturnError(t: ^testing.Test) {
 }
 
 @Bench
+fun BenchS3LargeObjectChunkedDecode1MB(b: ^testing.Bench) {
+	// 16 x 64 KiB chunks = 1 MiB chunked HTTP body.
+	let raw: List[U8] = []
+	var chunk: I64 = 0
+	for chunk < 16 {
+		AppendStringBytes(raw, "10000\r\n")
+		var j: I64 = 0
+		for j < 65536 {
+			raw.Push((chunk * 31 + j * 17 & 255) as U8)
+			j += 1
+		}
+		AppendStringBytes(raw, "\r\n")
+		chunk += 1
+	}
+	AppendStringBytes(raw, "0\r\n\r\n")
+	b.SetBytes(1048576)
+	b.Iter(() => {
+		match DecodeChunkedBodyBytes(raw, 0) {
+			.Ok(out) => b.Keep(out.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
 fun BenchS3SigV4Sign(b: ^testing.Bench) {
 	let hdrs: Map[String, String] = [:]
 	hdrs.Set("Host", "examplebucket.s3.amazonaws.com")
