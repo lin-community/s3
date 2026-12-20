@@ -4,6 +4,7 @@
 //! This core module only depends on `std.hash` and has zero OS or networking dependencies.
 
 import std.hash
+import std.sort
 
 /// AWS Signature Version 4 algorithm identifier.
 pub const SIGV4_ALGORITHM: String = "AWS4-HMAC-SHA256"
@@ -19,6 +20,18 @@ pub const EMPTY_SHA256_HEX: String = "e3b0c44298fc1c149afbf4c8996fb92427ae41e464
 
 /// Maximum presigned URL validity duration allowed by AWS SigV4 (7 days = 604800 seconds).
 pub const MAX_PRESIGN_EXPIRES: I64 = 604800
+
+/// RFC 2104 HMAC-SHA256 block size in bytes.
+const HMAC_SHA256_BLOCK_SIZE: I64 = 64
+
+/// RFC 2104 HMAC inner/outer pad bytes.
+const HMAC_IPAD_BYTE: U8 = 0x36
+const HMAC_OPAD_BYTE: U8 = 0x5c
+
+/// Standard HTTP/HTTPS default ports and valid TCP port upper bound (RFC 9110).
+const HTTP_DEFAULT_PORT: I64 = 80
+const HTTPS_DEFAULT_PORT: I64 = 443
+const MAX_TCP_PORT: I64 = 65535
 
 // --- Pure-Lin Byte / String / Crypto Helpers ---
 
@@ -61,11 +74,16 @@ pub fun Sha256Hex(data: String) -> String {
 	hash.Sha256Hex(data)
 }
 
+/// Computes the lowercase hex SHA-256 digest of raw bytes `data` via `std.hash`.
+pub fun Sha256HexBytes(data: List[U8]) -> String {
+	if data.Len() == 0 { return EMPTY_SHA256_HEX }
+	hash.Sha256Hex(BytesToString(data))
+}
+
 /// Computes RFC 2104 HMAC-SHA256 of `msg` using raw `key` bytes (returns 32 bytes).
 pub fun HmacSha256Bytes(key: List[U8], msg: String) -> List[U8] {
-	let blockSize: I64 = 64
 	var kPrime: List[U8] = []
-	if key.Len() > blockSize {
+	if key.Len() > HMAC_SHA256_BLOCK_SIZE {
 		kPrime = hash.Sha256Bytes(BytesToString(key))
 	} else {
 		var ki: I64 = 0
@@ -74,14 +92,14 @@ pub fun HmacSha256Bytes(key: List[U8], msg: String) -> List[U8] {
 			ki += 1
 		}
 	}
-	for kPrime.Len() < blockSize {
+	for kPrime.Len() < HMAC_SHA256_BLOCK_SIZE {
 		kPrime.Push(0 as U8)
 	}
 
 	let inner = StringBuilder.New()
 	var i: I64 = 0
-	for i < blockSize {
-		inner.AppendByte(kPrime[i] ^ 0x36 as U8)
+	for i < HMAC_SHA256_BLOCK_SIZE {
+		inner.AppendByte(kPrime[i] ^ HMAC_IPAD_BYTE)
 		i += 1
 	}
 	inner.Append(msg)
@@ -89,8 +107,8 @@ pub fun HmacSha256Bytes(key: List[U8], msg: String) -> List[U8] {
 
 	let outer = StringBuilder.New()
 	i = 0
-	for i < blockSize {
-		outer.AppendByte(kPrime[i] ^ 0x5c as U8)
+	for i < HMAC_SHA256_BLOCK_SIZE {
+		outer.AppendByte(kPrime[i] ^ HMAC_OPAD_BYTE)
 		i += 1
 	}
 	var hi: I64 = 0
@@ -189,19 +207,23 @@ fun CompareStrings(a: String, b: String) -> I64 {
 	0
 }
 
+fun CompareStringsOrd(a: String, b: String) -> Ordering {
+	let c = CompareStrings(a, b)
+	if c < 0 { return .Less }
+	if c > 0 { return .Greater }
+	.Equal
+}
+
 fun SortStrings(items: List[String]) -> List[String] {
 	let out: List[String] = []
 	var i: I64 = 0
 	for i < items.Len() {
 		out.Push(items[i])
-		var j = out.Len() - 1
-		for j > 0 && CompareStrings(out[j - 1], out[j]) > 0 {
-			let tmp = out[j - 1]
-			out.Set(j - 1, out[j])
-			out.Set(j, tmp)
-			j -= 1
-		}
 		i += 1
+	}
+	if out.Len() > 1 {
+		var view = out.SubMut(0, out.Len())
+		sort.SortBy[MutListView[String], String](var view, CompareStringsOrd)
 	}
 	out
 }
@@ -353,6 +375,16 @@ def QueryParam {
 	}
 }
 
+fun CompareQueryParamOrd(a: QueryParam, b: QueryParam) -> Ordering {
+	let cmpK = CompareStrings(a.key, b.key)
+	if cmpK < 0 { return .Less }
+	if cmpK > 0 { return .Greater }
+	let cmpV = CompareStrings(a.value, b.value)
+	if cmpV < 0 { return .Less }
+	if cmpV > 0 { return .Greater }
+	.Equal
+}
+
 /// Encodes and sorts `params` into an AWS SigV4 Canonical Query String (`k1=v1&k2=v2`).
 pub fun CanonicalQueryString(params: List[QueryParam]) -> String {
 	if params.Len() == 0 { return "" }
@@ -363,17 +395,11 @@ pub fun CanonicalQueryString(params: List[QueryParam]) -> String {
 			key: UriEncode(params[i].key, true)
 			value: UriEncode(params[i].value, true)
 		})
-		var j = encoded.Len() - 1
-		for j > 0 {
-			let cmpK = CompareStrings(encoded[j - 1].key, encoded[j].key)
-			let swap = cmpK > 0 || cmpK == 0 && CompareStrings(encoded[j - 1].value, encoded[j].value) > 0
-			if !swap { break }
-			let tmp = encoded[j - 1]
-			encoded.Set(j - 1, encoded[j])
-			encoded.Set(j, tmp)
-			j -= 1
-		}
 		i += 1
+	}
+	if encoded.Len() > 1 {
+		var view = encoded.SubMut(0, encoded.Len())
+		sort.SortBy[MutListView[QueryParam], QueryParam](var view, CompareQueryParamOrd)
 	}
 	let sb = StringBuilder.New()
 	i = 0
@@ -472,11 +498,35 @@ fun BuildCanonicalHeaders(headers: Map[String, String]) -> struct(String, String
 	.(canonSb.Build(), signedSb.Build())
 }
 
-/// Signs an HTTP request using AWS Signature Version 4 (`Authorization` header mode).
-///
-/// Automatically ensures `x-amz-date`, `x-amz-content-sha256`, and (if non-empty) `x-amz-security-token`
-/// are present in the signed headers unless already provided.
-pub fun SignRequest(req: SigV4Request) -> SigV4Result ! String {
+fun BuildCanonicalRequest(method: String, canonUri: String, canonQuery: String, canonHeaders: String, signedHeaders: String, payloadHash: String) -> String {
+	let crSb = StringBuilder.New()
+	crSb.Append(method)
+	crSb.AppendByte(b'\n')
+	crSb.Append(canonUri)
+	crSb.AppendByte(b'\n')
+	crSb.Append(canonQuery)
+	crSb.AppendByte(b'\n')
+	crSb.Append(canonHeaders)
+	crSb.AppendByte(b'\n')
+	crSb.Append(signedHeaders)
+	crSb.AppendByte(b'\n')
+	crSb.Append(payloadHash)
+	crSb.Build()
+}
+
+fun BuildStringToSign(amzDate: String, credentialScope: String, canonicalRequest: String) -> String {
+	let stsSb = StringBuilder.New()
+	stsSb.Append(SIGV4_ALGORITHM)
+	stsSb.AppendByte(b'\n')
+	stsSb.Append(amzDate)
+	stsSb.AppendByte(b'\n')
+	stsSb.Append(credentialScope)
+	stsSb.AppendByte(b'\n')
+	stsSb.Append(Sha256Hex(canonicalRequest))
+	stsSb.Build()
+}
+
+fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: String) -> SigV4Result ! String {
 	try ValidateAmzDate(req.amzDate)
 	let service = if req.service == "" { DEFAULT_SERVICE } else { req.service }
 	let dateStamp = req.amzDate.Slice(0, 8)
@@ -516,36 +566,13 @@ pub fun SignRequest(req: SigV4Request) -> SigV4Result ! String {
 		hdrs.Set("X-Amz-Security-Token", req.sessionToken)
 	}
 
-	let canonUri = CanonicalUri(req.path)
-	let canonQuery = CanonicalQueryString(req.query)
 	let hdrPair = BuildCanonicalHeaders(hdrs)
 	let canonHeaders = hdrPair.0
 	let signedHeaders = hdrPair.1
 
-	let crSb = StringBuilder.New()
-	crSb.Append(method)
-	crSb.AppendByte(b'\n')
-	crSb.Append(canonUri)
-	crSb.AppendByte(b'\n')
-	crSb.Append(canonQuery)
-	crSb.AppendByte(b'\n')
-	crSb.Append(canonHeaders)
-	crSb.AppendByte(b'\n')
-	crSb.Append(signedHeaders)
-	crSb.AppendByte(b'\n')
-	crSb.Append(payloadHash)
-	let canonicalRequest = crSb.Build()
-
+	let canonicalRequest = BuildCanonicalRequest(method, canonUri, canonQuery, canonHeaders, signedHeaders, payloadHash)
 	let credentialScope = dateStamp + "/" + req.region + "/" + service + "/aws4_request"
-	let stsSb = StringBuilder.New()
-	stsSb.Append(SIGV4_ALGORITHM)
-	stsSb.AppendByte(b'\n')
-	stsSb.Append(req.amzDate)
-	stsSb.AppendByte(b'\n')
-	stsSb.Append(credentialScope)
-	stsSb.AppendByte(b'\n')
-	stsSb.Append(Sha256Hex(canonicalRequest))
-	let stringToSign = stsSb.Build()
+	let stringToSign = BuildStringToSign(req.amzDate, credentialScope, canonicalRequest)
 
 	let signingKey = DeriveSigningKey(req.secretKey, dateStamp, req.region, service)
 	let signature = HmacSha256Hex(signingKey, stringToSign)
@@ -564,6 +591,14 @@ pub fun SignRequest(req: SigV4Request) -> SigV4Result ! String {
 		payloadHash: payloadHash
 		headers: hdrs
 	})
+}
+
+/// Signs an HTTP request using AWS Signature Version 4 (`Authorization` header mode).
+///
+/// Automatically ensures `x-amz-date`, `x-amz-content-sha256`, and (if non-empty) `x-amz-security-token`
+/// are present in the signed headers unless already provided.
+pub fun SignRequest(req: SigV4Request) -> SigV4Result ! String {
+	SignRequestPrecomputed(req, CanonicalUri(req.path), CanonicalQueryString(req.query))
 }
 
 // --- S3 Configuration & URL Routing ---
@@ -596,88 +631,38 @@ def S3Config {
 	}
 
 	/// Creates an `S3Config` for AWS S3 (`https://s3.<region>.amazonaws.com`, virtual-hosted style).
-
 	pub fun Aws(region: String, accessKey: String, secretKey: String) -> S3Config {
 		let ep = if region == "us-east-1" { "https://s3.amazonaws.com" } else { "https://s3." + region + ".amazonaws.com" }
-		S3Config{
-			endpoint: ep
-			region: region
-			accessKey: accessKey
-			secretKey: secretKey
-			sessionToken: ""
-			pathStyle: false
-			service: DEFAULT_SERVICE
-		}
+		S3Config.New(ep, region, accessKey, secretKey)
 	}
 
 	/// Creates an `S3Config` for MinIO (path-style addressing, default region `"us-east-1"`).
-
 	pub fun Minio(endpoint: String, accessKey: String, secretKey: String) -> S3Config {
-		S3Config{
-			endpoint: endpoint
-			region: "us-east-1"
-			accessKey: accessKey
-			secretKey: secretKey
-			sessionToken: ""
-			pathStyle: true
-			service: DEFAULT_SERVICE
-		}
+		S3Config.New(endpoint, "us-east-1", accessKey, secretKey).WithPathStyle(true)
 	}
 
 	/// Creates an `S3Config` for Cloudflare R2 (`https://<accountId>.r2.cloudflarestorage.com`, region `"auto"`, path-style).
-
 	pub fun R2(accountId: String, accessKey: String, secretKey: String) -> S3Config {
-		S3Config{
-			endpoint: "https://" + accountId + ".r2.cloudflarestorage.com"
-			region: "auto"
-			accessKey: accessKey
-			secretKey: secretKey
-			sessionToken: ""
-			pathStyle: true
-			service: DEFAULT_SERVICE
-		}
+		S3Config.New("https://" + accountId + ".r2.cloudflarestorage.com", "auto", accessKey, secretKey).WithPathStyle(true)
 	}
 
 	/// Creates an `S3Config` for Aliyun OSS S3-compatible endpoint (`https://oss-<region>.aliyuncs.com`, virtual-hosted style).
-
 	pub fun AliyunOss(region: String, accessKey: String, secretKey: String) -> S3Config {
-		S3Config{
-			endpoint: "https://oss-" + region + ".aliyuncs.com"
-			region: region
-			accessKey: accessKey
-			secretKey: secretKey
-			sessionToken: ""
-			pathStyle: false
-			service: DEFAULT_SERVICE
-		}
+		S3Config.New("https://oss-" + region + ".aliyuncs.com", region, accessKey, secretKey)
 	}
 
 	/// Returns a copy of this config with a temporary STS `sessionToken`.
-
 	pub fun WithSessionToken(self, token: String) -> S3Config {
-		S3Config{
-			endpoint: self.endpoint
-			region: self.region
-			accessKey: self.accessKey
-			secretKey: self.secretKey
-			sessionToken: token
-			pathStyle: self.pathStyle
-			service: self.service
-		}
+		var copy = self
+		copy.sessionToken = token
+		copy
 	}
 
 	/// Returns a copy of this config with explicit `pathStyle` routing (`true` for path-style, `false` for virtual-hosted).
-
 	pub fun WithPathStyle(self, pathStyle: Bool) -> S3Config {
-		S3Config{
-			endpoint: self.endpoint
-			region: self.region
-			accessKey: self.accessKey
-			secretKey: self.secretKey
-			sessionToken: self.sessionToken
-			pathStyle: pathStyle
-			service: self.service
-		}
+		var copy = self
+		copy.pathStyle = pathStyle
+		copy
 	}
 }
 
@@ -697,15 +682,15 @@ pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Requ
 	let ep = TrimSpaces(cfg.endpoint)
 	var scheme = ""
 	var rest = ""
-	var defaultPort: I64 = 80
+	var defaultPort: I64 = HTTP_DEFAULT_PORT
 	if ep.StartsWith("https://") {
 		scheme = "https"
 		rest = ep.Slice(8, ep.Len())
-		defaultPort = 443
+		defaultPort = HTTPS_DEFAULT_PORT
 	} else if ep.StartsWith("http://") {
 		scheme = "http"
 		rest = ep.Slice(7, ep.Len())
-		defaultPort = 80
+		defaultPort = HTTP_DEFAULT_PORT
 	} else {
 		return .Err("s3: endpoint must start with http:// or https://")
 	}
@@ -746,7 +731,7 @@ pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Requ
 	} else {
 		defaultPort
 	}
-	if port <= 0 || port > 65535 {
+	if port <= 0 || port > MAX_TCP_PORT {
 		return .Err("s3: endpoint port out of range (1..65535)")
 	}
 
@@ -822,29 +807,8 @@ pub fun PresignUrlAt(cfg: S3Config, method: String, bucket: String, key: String,
 	let canonHeaders = "host:" + target.hostHeader + "\n"
 	let signedHeaders = "host"
 
-	let crSb = StringBuilder.New()
-	crSb.Append(upperMethod)
-	crSb.AppendByte(b'\n')
-	crSb.Append(target.encodedPath)
-	crSb.AppendByte(b'\n')
-	crSb.Append(canonQuery)
-	crSb.AppendByte(b'\n')
-	crSb.Append(canonHeaders)
-	crSb.AppendByte(b'\n')
-	crSb.Append(signedHeaders)
-	crSb.AppendByte(b'\n')
-	crSb.Append(UNSIGNED_PAYLOAD)
-	let canonicalRequest = crSb.Build()
-
-	let stsSb = StringBuilder.New()
-	stsSb.Append(SIGV4_ALGORITHM)
-	stsSb.AppendByte(b'\n')
-	stsSb.Append(amzDate)
-	stsSb.AppendByte(b'\n')
-	stsSb.Append(credScope)
-	stsSb.AppendByte(b'\n')
-	stsSb.Append(Sha256Hex(canonicalRequest))
-	let stringToSign = stsSb.Build()
+	let canonicalRequest = BuildCanonicalRequest(upperMethod, target.encodedPath, canonQuery, canonHeaders, signedHeaders, UNSIGNED_PAYLOAD)
+	let stringToSign = BuildStringToSign(amzDate, credScope, canonicalRequest)
 
 	let signingKey = DeriveSigningKey(cfg.secretKey, dateStamp, cfg.region, service)
 	let signature = HmacSha256Hex(signingKey, stringToSign)
@@ -965,9 +929,24 @@ fun ParseHexI64(s: String) -> ?I64 {
 
 /// Unescapes standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#NN;`, `&#xHH;`).
 pub fun XmlUnescape(s: String) -> String {
-	let sb = StringBuilder.New()
 	let n = s.Len()
-	var i: I64 = 0
+	// Fast path: skip allocation when no entity marker `&` is present.
+	var firstAmp: I64 = -1
+	var scan: I64 = 0
+	for scan < n {
+		if s.ByteAt(scan) == b'&' {
+			firstAmp = scan
+			break
+		}
+		scan += 1
+	}
+	if firstAmp < 0 { return s }
+
+	let sb = StringBuilder.New()
+	if firstAmp > 0 {
+		sb.Append(s.Slice(0, firstAmp))
+	}
+	var i = firstAmp
 	for i < n {
 		if s.ByteAt(i) == b'&' {
 			let semi = FindSubstringFrom(s, ";", i + 1)
@@ -1009,122 +988,261 @@ pub fun XmlUnescape(s: String) -> String {
 	sb.Build()
 }
 
-/// Finds the start/end byte offsets of the inner content of an XML element `<tag ...>inner</tag>` from `fromPos`.
-/// Returns `.Some(.(innerStart, innerEnd, afterCloseTag))` or `.None`.
-fun FindXmlTagRange(xml: String, tag: String, fromPos: I64) -> ?struct(I64, I64, I64) {
-	let openPrefix = "<" + tag
-	let closeTag = "</" + tag + ">"
-	let n = xml.Len()
-	var search = fromPos
-	for search < n {
-		let idx = FindSubstringFrom(xml, openPrefix, search)
-		if idx < 0 { return .None }
-		let afterName = idx + openPrefix.Len()
-		if afterName >= n { return .None }
-		let nextCh = xml.ByteAt(afterName)
-		// Match `<tag>`, `<tag ...>`, or `<tag/>` (do not match `<tagExtra>`)
-		if nextCh != b'>' && nextCh != b' ' && nextCh != b'\t' && nextCh != b'\r' && nextCh != b'\n' && nextCh != b'/' {
-			search = afterName
+// Single-pass XML element cursor helpers.
+// Scans XML elements sequentially without rescanning or allocating `"<"+tag` search strings.
+
+fun IsXmlNameDelimiter(b: U8) -> Bool {
+	b == b'>' || b == b'/' || b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+struct XmlElementSpan {
+	name: String
+	innerStart: I64
+	innerEnd: I64
+	nextPos: I64
+}
+
+fun FindByteFrom(s: String, target: U8, start: I64, end: I64) -> I64 {
+	var i = start
+	for i < end {
+		if s.ByteAt(i) == target { return i }
+		i += 1
+	}
+	-1
+}
+
+/// Scans the next XML element starting at or after `fromPos` within `[fromPos, limit)`.
+/// Handles comments (`<!-- ... -->`), processing instructions (`<? ... ?>`), CDATA, self-closing tags,
+/// and nested elements with the same tag name.
+fun NextXmlElement(xml: String, fromPos: I64, limit: I64) -> ?XmlElementSpan {
+	var pos = fromPos
+	for pos < limit {
+		let lt = FindByteFrom(xml, b'<', pos, limit)
+		if lt < 0 || lt + 1 >= limit { return .None }
+		let nextCh = xml.ByteAt(lt + 1)
+		// Skip processing instructions `<?...?>`
+		if nextCh == b'?' {
+			let piEnd = FindSubstringFrom(xml, "?>", lt + 2)
+			if piEnd < 0 || piEnd + 2 > limit { return .None }
+			pos = piEnd + 2
 			continue
 		}
-		let gt = FindSubstringFrom(xml, ">", afterName)
-		if gt < 0 { return .None }
-		// Self-closing tag `<tag/>` -> empty inner content
-		if gt > afterName && xml.ByteAt(gt - 1) == b'/' {
-			return .Some(.(gt, gt, gt + 1))
+		// Skip comments `<!--...-->` or declarations `<!...>`
+		if nextCh == b'!' {
+			if lt + 4 <= limit && xml.Slice(lt, lt + 4) == "<!--" {
+				let cEnd = FindSubstringFrom(xml, "-->", lt + 4)
+				if cEnd < 0 || cEnd + 3 > limit { return .None }
+				pos = cEnd + 3
+				continue
+			}
+			let gtDecl = FindByteFrom(xml, b'>', lt + 2, limit)
+			if gtDecl < 0 { return .None }
+			pos = gtDecl + 1
+			continue
 		}
+		// Unexpected closing tag inside current scope: stop scanning siblings
+		if nextCh == b'/' { return .None }
+
+		// Parse element name
+		var nameEnd = lt + 1
+		for nameEnd < limit && !IsXmlNameDelimiter(xml.ByteAt(nameEnd)) {
+			nameEnd += 1
+		}
+		if nameEnd == lt + 1 {
+			pos = lt + 1
+			continue
+		}
+		let name = xml.Slice(lt + 1, nameEnd)
+		let gt = FindByteFrom(xml, b'>', nameEnd, limit)
+		if gt < 0 { return .None }
+
+		// Self-closing `<Tag .../>`
+		if gt > nameEnd && xml.ByteAt(gt - 1) == b'/' {
+			return .Some(XmlElementSpan{
+				name: name
+				innerStart: gt
+				innerEnd: gt
+				nextPos: gt + 1
+			})
+		}
+
+		// Scan forward tracking depth of identical tag names until matching `</Name>`
 		let innerStart = gt + 1
-		let closeIdx = FindSubstringFrom(xml, closeTag, innerStart)
-		if closeIdx < 0 { return .None }
-		return .Some(.(innerStart, closeIdx, closeIdx + closeTag.Len()))
+		var scan = innerStart
+		var depth: I64 = 1
+		for scan < limit {
+			let nextLt = FindByteFrom(xml, b'<', scan, limit)
+			if nextLt < 0 || nextLt + 1 >= limit { return .None }
+			let c1 = xml.ByteAt(nextLt + 1)
+			if c1 == b'!' {
+				if nextLt + 4 <= limit && xml.Slice(nextLt, nextLt + 4) == "<!--" {
+					let cEnd = FindSubstringFrom(xml, "-->", nextLt + 4)
+					if cEnd < 0 || cEnd + 3 > limit { return .None }
+					scan = cEnd + 3
+					continue
+				}
+				let g = FindByteFrom(xml, b'>', nextLt + 2, limit)
+				if g < 0 { return .None }
+				scan = g + 1
+				continue
+			}
+			if c1 == b'?' {
+				let pEnd = FindSubstringFrom(xml, "?>", nextLt + 2)
+				if pEnd < 0 || pEnd + 2 > limit { return .None }
+				scan = pEnd + 2
+				continue
+			}
+			if c1 == b'/' {
+				var closeNameEnd = nextLt + 2
+				for closeNameEnd < limit && !IsXmlNameDelimiter(xml.ByteAt(closeNameEnd)) {
+					closeNameEnd += 1
+				}
+				let closeGt = FindByteFrom(xml, b'>', closeNameEnd, limit)
+				if closeGt < 0 { return .None }
+				if closeNameEnd - (nextLt + 2) == name.Len() && xml.Slice(nextLt + 2, closeNameEnd) == name {
+					depth -= 1
+					if depth == 0 {
+						return .Some(XmlElementSpan{
+							name: name
+							innerStart: innerStart
+							innerEnd: nextLt
+							nextPos: closeGt + 1
+						})
+					}
+				}
+				scan = closeGt + 1
+				continue
+			}
+			var openNameEnd = nextLt + 1
+			for openNameEnd < limit && !IsXmlNameDelimiter(xml.ByteAt(openNameEnd)) {
+				openNameEnd += 1
+			}
+			let openGt = FindByteFrom(xml, b'>', openNameEnd, limit)
+			if openGt < 0 { return .None }
+			let selfClosing = openGt > openNameEnd && xml.ByteAt(openGt - 1) == b'/'
+			if !selfClosing && openNameEnd - (nextLt + 1) == name.Len() && xml.Slice(nextLt + 1, openNameEnd) == name {
+				depth += 1
+			}
+			scan = openGt + 1
+		}
+		return .None
 	}
 	.None
 }
 
-fun ExtractXmlText(xml: String, tag: String) -> String {
-	match FindXmlTagRange(xml, tag, 0) {
-		.Some(r) => XmlUnescape(xml.Slice(r.0, r.1))
-		.None => ""
-	}
-}
-
-fun StripXmlBlocks(xml: String, tag: String) -> String {
-	let sb = StringBuilder.New()
+fun FindRootXmlElement(xml: String, rootTag: String) -> ?XmlElementSpan {
 	var pos: I64 = 0
-	let openPrefix = "<" + tag
-	for pos < xml.Len() {
-		match FindXmlTagRange(xml, tag, pos) {
-			.Some(r) => {
-				let startIdx = FindSubstringFrom(xml, openPrefix, pos)
-				if startIdx >= pos {
-					sb.Append(xml.Slice(pos, startIdx))
-				}
-				pos = r.2
+	let n = xml.Len()
+	for pos < n {
+		match NextXmlElement(xml, pos, n) {
+			.Some(el) => {
+				if el.name == rootTag { return .Some(el) }
+				pos = el.nextPos
 			}
-			.None => {
-				sb.Append(xml.Slice(pos, xml.Len()))
-				break
-			}
+			.None => return .None
 		}
 	}
-	sb.Build()
+	.None
 }
 
-/// Parses an S3 `ListObjectsV2` XML response body (`<ListBucketResult>`).
-pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! String {
-	let rootRange = match FindXmlTagRange(xml, "ListBucketResult", 0) {
-		.Some(r) => r
-		.None => return .Err("s3: missing <ListBucketResult> element in XML response")
-	}
-	let body = xml.Slice(rootRange.0, rootRange.1)
-
-	// Strip nested <Contents> and <CommonPrefixes> blocks so top-level fields work in any XML element order.
-	let topLevel = StripXmlBlocks(StripXmlBlocks(body, "Contents"), "CommonPrefixes")
-
-	let name = ExtractXmlText(topLevel, "Name")
-	let prefix = ExtractXmlText(topLevel, "Prefix")
-	let delimiter = ExtractXmlText(topLevel, "Delimiter")
-	let keyCount = ParseI64Strict(ExtractXmlText(topLevel, "KeyCount")) ?? 0
-	let maxKeys = ParseI64Strict(ExtractXmlText(topLevel, "MaxKeys")) ?? 0
-	let isTruncated = AsciiToLower(TrimSpaces(ExtractXmlText(topLevel, "IsTruncated"))) == "true"
-	let continuationToken = ExtractXmlText(topLevel, "ContinuationToken")
-	let nextContinuationToken = ExtractXmlText(topLevel, "NextContinuationToken")
-
-	let contents: List[ObjectInfo] = []
-	var pos: I64 = 0
-	for {
-		match FindXmlTagRange(body, "Contents", pos) {
-			.Some(r) => {
-				let itemXml = body.Slice(r.0, r.1)
-				let key = ExtractXmlText(itemXml, "Key")
-				let lastModified = ExtractXmlText(itemXml, "LastModified")
-				let etag = ExtractXmlText(itemXml, "ETag")
-				let size = ParseI64Strict(ExtractXmlText(itemXml, "Size")) ?? 0
-				let storageClass = ExtractXmlText(itemXml, "StorageClass")
-				contents.Push(ObjectInfo{
-					key: key
-					lastModified: lastModified
-					etag: etag
-					size: size
-					storageClass: storageClass
-				})
-				pos = r.2
+fun ParseContentsElement(xml: String, start: I64, end: I64) -> ObjectInfo {
+	var key = ""
+	var lastModified = ""
+	var etag = ""
+	var size: I64 = 0
+	var storageClass = ""
+	var pos = start
+	for pos < end {
+		match NextXmlElement(xml, pos, end) {
+			.Some(el) => {
+				let val = XmlUnescape(xml.Slice(el.innerStart, el.innerEnd))
+				if el.name == "Key" {
+					key = val
+				} else if el.name == "LastModified" {
+					lastModified = val
+				} else if el.name == "ETag" {
+					etag = val
+				} else if el.name == "Size" {
+					size = ParseI64Strict(val) ?? 0
+				} else if el.name == "StorageClass" {
+					storageClass = val
+				}
+				pos = el.nextPos
 			}
 			.None => break
 		}
 	}
+	ObjectInfo{
+		key: key
+		lastModified: lastModified
+		etag: etag
+		size: size
+		storageClass: storageClass
+	}
+}
 
+/// Parses an S3 `ListObjectsV2` XML response body (`<ListBucketResult>`) in a single O(n) pass.
+pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! String {
+	let root = match FindRootXmlElement(xml, "ListBucketResult") {
+		.Some(r) => r
+		.None => return .Err("s3: missing <ListBucketResult> element in XML response")
+	}
+
+	var name = ""
+	var prefix = ""
+	var delimiter = ""
+	var keyCount: I64 = 0
+	var maxKeys: I64 = 0
+	var isTruncated = false
+	var continuationToken = ""
+	var nextContinuationToken = ""
+	let contents: List[ObjectInfo] = []
 	let commonPrefixes: List[String] = []
-	pos = 0
-	for {
-		match FindXmlTagRange(body, "CommonPrefixes", pos) {
-			.Some(r) => {
-				let cpXml = body.Slice(r.0, r.1)
-				let p = ExtractXmlText(cpXml, "Prefix")
-				if p != "" {
-					commonPrefixes.Push(p)
+
+	var pos = root.innerStart
+	let end = root.innerEnd
+	for pos < end {
+		match NextXmlElement(xml, pos, end) {
+			.Some(el) => {
+				if el.name == "Contents" {
+					contents.Push(ParseContentsElement(xml, el.innerStart, el.innerEnd))
+				} else if el.name == "CommonPrefixes" {
+					var cpPos = el.innerStart
+					for cpPos < el.innerEnd {
+						match NextXmlElement(xml, cpPos, el.innerEnd) {
+							.Some(child) => {
+								if child.name == "Prefix" {
+									let p = XmlUnescape(xml.Slice(child.innerStart, child.innerEnd))
+									if p != "" {
+										commonPrefixes.Push(p)
+									}
+								}
+								cpPos = child.nextPos
+							}
+							.None => break
+						}
+					}
+				} else {
+					let val = XmlUnescape(xml.Slice(el.innerStart, el.innerEnd))
+					if el.name == "Name" {
+						name = val
+					} else if el.name == "Prefix" {
+						prefix = val
+					} else if el.name == "Delimiter" {
+						delimiter = val
+					} else if el.name == "KeyCount" {
+						keyCount = ParseI64Strict(val) ?? 0
+					} else if el.name == "MaxKeys" {
+						maxKeys = ParseI64Strict(val) ?? 0
+					} else if el.name == "IsTruncated" {
+						isTruncated = AsciiToLower(TrimSpaces(val)) == "true"
+					} else if el.name == "ContinuationToken" {
+						continuationToken = val
+					} else if el.name == "NextContinuationToken" {
+						nextContinuationToken = val
+					}
 				}
-				pos = r.2
+				pos = el.nextPos
 			}
 			.None => break
 		}
@@ -1144,19 +1262,45 @@ pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! String {
 	})
 }
 
-/// Parses an S3 XML `<Error>` response body.
+/// Parses an S3 XML `<Error>` response body in a single O(n) pass.
 pub fun ParseErrorXml(xml: String, statusCode: I64) -> S3Error ! String {
-	let rootRange = match FindXmlTagRange(xml, "Error", 0) {
+	let root = match FindRootXmlElement(xml, "Error") {
 		.Some(r) => r
 		.None => return .Err("s3: missing <Error> element in XML response")
 	}
-	let body = xml.Slice(rootRange.0, rootRange.1)
+	var code = ""
+	var message = ""
+	var resource = ""
+	var requestId = ""
+	var hostId = ""
+	var pos = root.innerStart
+	let end = root.innerEnd
+	for pos < end {
+		match NextXmlElement(xml, pos, end) {
+			.Some(el) => {
+				let val = XmlUnescape(xml.Slice(el.innerStart, el.innerEnd))
+				if el.name == "Code" {
+					code = val
+				} else if el.name == "Message" {
+					message = val
+				} else if el.name == "Resource" {
+					resource = val
+				} else if el.name == "RequestId" {
+					requestId = val
+				} else if el.name == "HostId" {
+					hostId = val
+				}
+				pos = el.nextPos
+			}
+			.None => break
+		}
+	}
 	.Ok(S3Error{
 		statusCode: statusCode
-		code: ExtractXmlText(body, "Code")
-		message: ExtractXmlText(body, "Message")
-		resource: ExtractXmlText(body, "Resource")
-		requestId: ExtractXmlText(body, "RequestId")
-		hostId: ExtractXmlText(body, "HostId")
+		code: code
+		message: message
+		resource: resource
+		requestId: requestId
+		hostId: hostId
 	})
 }

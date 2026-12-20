@@ -1,7 +1,10 @@
 @file:When(BuildTarget.IS_TEST)
 
+import std.fs
 import std.http
 import std.net
+import std.os
+import std.process
 import std.testing
 
 const AWS_TEST_ACCESS_KEY: String = "AKIAIOSFODNN7EXAMPLE"
@@ -460,7 +463,6 @@ fun TestS3ClientLoopbackMockServer(t: ^testing.Test) {
 			_ = http.ServeOne(listener, MockS3HandleRequest)
 			i += 1
 		}
-		listener.Close()
 		0
 	}
 
@@ -555,5 +557,283 @@ fun TestS3ClientLoopbackMockServer(t: ^testing.Test) {
 		.Err(e) => t.Fail("DecodeChunkedBody failed: " + e)
 	}
 
+	client.Close()
 	_ = srvTask.Join()
+	listener.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestS3BinaryObjectRoundtripAndKeepAliveReuse(t: ^testing.Test) {
+	// Construct binary payload containing every byte 0x00..0xFF, invalid UTF-8, and literal "\r\n0\r\n\r\n"
+	let binPayload: List[U8] = []
+	var b: I64 = 0
+	for b < 256 {
+		binPayload.Push(b as U8)
+		b += 1
+	}
+	let tricky = "\r\n0\r\n\r\n\0\xFF\xFE\x80"
+	AppendStringBytes(binPayload, tricky)
+	// Make payload > 64 KiB to exercise multi-chunk TCP recv & O(n) streaming
+	var rep: I64 = 0
+	for rep < 256 {
+		var k: I64 = 0
+		for k < 256 {
+			binPayload.Push((k + rep & 255) as U8)
+			k += 1
+		}
+		rep += 1
+	}
+	let expectedLen = binPayload.Len()
+	let expectedSha = Sha256HexBytes(binPayload)
+
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("mock keep-alive listener failed: " + e)
+			return
+		}
+	}
+
+	let port = listener.Port()
+
+	// Mock keep-alive server: handles 3 requests on ONE single accepted TCP connection!
+	// Request 1: PUT /bin/blob.dat (stores binary bytes)
+	// Request 2: GET /bin/blob.dat (returns exact binary bytes with Content-Length + Connection: keep-alive)
+	// Request 3: GET /bin/chunked.dat (returns binary bytes with Transfer-Encoding: chunked + Connection: close)
+	let srvTask = spawn {
+		var acceptCount: I64 = 0
+		let stored: List[U8] = []
+		var conn = match listener.Accept() {
+			.Ok(c) => {
+				acceptCount += 1
+				c
+			}
+			.Err(_) => {
+				return -1
+			}
+		}
+		conn.SetReadTimeoutMs(5000)
+
+		var reqBuf: List[U8] = []
+		var reqNum: I64 = 0
+		for reqNum < 3 {
+			// Read HTTP request header + body
+			var sep: I64 = -1
+			for {
+				sep = FindCrlfCrlfBytes(reqBuf, 0)
+				if sep >= 0 { break }
+				match conn.Recv(16384) {
+					.Ok(ch) => {
+						if ch.Len() == 0 { break }
+						AppendStringBytes(reqBuf, ch)
+					}
+					.Err(_) => break
+				}
+			}
+			if sep < 0 { break }
+			let headStr = SliceBytesToString(reqBuf, 0, sep)
+			let parsedReq = match http.ParseRequest(headStr + "\r\n\r\n") {
+				.Ok(r) => r
+				.Err(_) => break
+			}
+			let lowerH = LowercaseHeaders(parsedReq.headers)
+			let cl = ParseI64Strict(lowerH.GetOr("content-length", "")) ?? 0
+			let bodyStart = sep + 4
+			for reqBuf.Len() < bodyStart + cl {
+				match conn.Recv(16384) {
+					.Ok(ch) => {
+						if ch.Len() == 0 { break }
+						AppendStringBytes(reqBuf, ch)
+					}
+					.Err(_) => break
+				}
+			}
+			let bodySlice = SliceBytesToList(reqBuf, bodyStart, bodyStart + cl)
+			reqBuf = SliceBytesToList(reqBuf, bodyStart + cl, reqBuf.Len())
+
+			if parsedReq.method == "PUT" {
+				stored.Clear()
+				var si: I64 = 0
+				for si < bodySlice.Len() {
+					stored.Push(bodySlice[si])
+					si += 1
+				}
+				let respHead = "HTTP/1.1 200 OK\r\nETag: \"bin-etag-1\"\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+				_ = SendAllTcp(conn, respHead)
+			} else if parsedReq.path == "/bin/blob.dat" {
+				let respHead = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"bin-etag-1\"\r\nContent-Length: " + I64ToString(stored.Len()) + "\r\nConnection: keep-alive\r\n\r\n"
+				_ = SendAllTcp(conn, respHead)
+				_ = SendAllTcpBytes(conn, stored)
+			} else {
+				// Return stored binary payload using chunked encoding (2 chunks)
+				let splitAt: I64 = 300
+				let part1 = SliceBytesToList(stored, 0, splitAt)
+				let part2 = SliceBytesToList(stored, splitAt, stored.Len())
+				let respHead = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+				_ = SendAllTcp(conn, respHead)
+				_ = SendAllTcp(conn, "12c\r\n")
+				_ = SendAllTcpBytes(conn, part1)
+				_ = SendAllTcp(conn, "\r\n")
+				// Second chunk hex size
+				let hexDigits = "0123456789abcdef"
+				var rem = part2.Len()
+				var hexRev: List[U8] = []
+				for rem > 0 {
+					hexRev.Push(hexDigits.ByteAt(rem & 15))
+					rem = rem >> 4
+				}
+				let hexSb = StringBuilder.New()
+				var hi = hexRev.Len() - 1
+				for hi >= 0 {
+					hexSb.AppendByte(hexRev[hi])
+					hi -= 1
+				}
+				hexSb.Append("\r\n")
+				_ = SendAllTcp(conn, hexSb.Build())
+				_ = SendAllTcpBytes(conn, part2)
+				_ = SendAllTcp(conn, "\r\n0\r\n\r\n")
+			}
+			reqNum += 1
+		}
+		conn.Close()
+		acceptCount
+	}
+
+	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AKIA_BIN", "SECRET_BIN")
+	let client = S3Client.New(cfg).WithTimeoutMs(5000).WithKeepAlive(true)
+
+	// 1. PUT binary bytes
+	match client.PutObjectBytes("bin", "blob.dat", binPayload, "application/octet-stream") {
+		.Ok(putRes) => t.Equal(putRes.etag, "\"bin-etag-1\"")
+		.Err(e) => t.Fail("PutObjectBytes failed: " + e)
+	}
+
+	// 2. GET binary bytes over the SAME keep-alive connection (Content-Length framing)
+	match client.GetObjectBytes("bin", "blob.dat") {
+		.Ok(got) => {
+			t.Equal(got.contentLength, expectedLen)
+			t.Equal(got.body.Len(), expectedLen)
+			t.Equal(Sha256HexBytes(got.body), expectedSha)
+			t.Equal(got.body[0], 0 as U8)
+			t.Equal(got.body[255], 255 as U8)
+		}
+		.Err(e) => t.Fail("GetObjectBytes failed: " + e)
+	}
+
+	// 3. GET binary bytes over the SAME keep-alive connection (chunked framing containing literal "\r\n0\r\n\r\n")
+	match client.GetObjectBytes("bin", "chunked.dat") {
+		.Ok(got) => {
+			t.Equal(got.body.Len(), expectedLen)
+			t.Equal(Sha256HexBytes(got.body), expectedSha)
+		}
+		.Err(e) => t.Fail("GetObjectBytes chunked failed: " + e)
+	}
+
+	client.Close()
+	let accepted = srvTask.Join()
+	listener.Close()
+	t.Equal(accepted, 1)
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestHttpsFakeCurlAndTempFileCleanup(t: ^testing.Test) {
+	if os.HostOS() == "windows" { return }
+	let dir = t.TempDir()
+	let fakeCurl = dir + "/fake_curl.sh"
+	let capturedBody = dir + "/captured_body.bin"
+	let script = "#!/bin/sh\n" + "BODY_ARG=\"\"\n" + "PREV=\"\"\n" + "for arg in \"$@\"; do\n" + "  if [ \"$PREV\" = \"--data-binary\" ]; then\n" + "    BODY_ARG=\"$arg\"\n" + "  fi\n" + "  PREV=\"$arg\"\n" + "done\n" + "if [ -n \"$BODY_ARG\" ]; then\n" + "  SRC=\"$" + "{BODY_ARG#@}\"\n" + "  cp \"$SRC\" \"" + capturedBody + "\"\n" + "fi\n" + "printf 'HTTP/1.1 100 Continue\\r\\n\\r\\nHTTP/1.1 200 OK\\r\\nETag: \"https-etag\"\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n'\n" + "printf '\\x00\\x01\\xfe\\xffOK'\n"
+
+	if let .Err(e) = fs.WriteText(fakeCurl, script) {
+		t.Fail("failed to write fake curl: " + e.ToString())
+		return
+	}
+	var chmodCmd = process.Command.New("chmod")
+	chmodCmd.Arg("+x")
+	chmodCmd.Arg(fakeCurl)
+	if let .Err(e) = chmodCmd.Status() {
+		t.Fail("chmod fake curl failed: " + e.ToString())
+		return
+	}
+
+	let cfg = S3Config.New("https://mock.s3.local", "us-east-1", "AK_HTTPS", "SK_HTTPS").WithPathStyle(true)
+	let client = S3Client.New(cfg).WithCurlPath(fakeCurl).WithTimeoutMs(5000)
+
+	let sendBytes: List[U8] = [0 as U8, 1 as U8, 127 as U8, 128 as U8, 255 as U8]
+	match client.PutObjectBytes("bkt", "obj.bin", sendBytes, "application/octet-stream") {
+		.Ok(out) => t.Equal(out.etag, "\"https-etag\"")
+		.Err(e) => t.Fail("HTTPS PutObjectBytes via fake curl failed: " + e)
+	}
+	t.Assert(fs.Exists(capturedBody), "fake curl did not receive staged body file")
+
+	match client.GetObjectBytes("bkt", "obj.bin") {
+		.Ok(got) => {
+			t.Equal(got.etag, "\"https-etag\"")
+			t.Equal(got.body.Len(), 6)
+			t.Equal(got.body[0], 0 as U8)
+			t.Equal(got.body[1], 1 as U8)
+			t.Equal(got.body[2], 254 as U8)
+			t.Equal(got.body[3], 255 as U8)
+			t.Equal(got.body[4], b'O')
+			t.Equal(got.body[5], b'K')
+		}
+		.Err(e) => t.Fail("HTTPS GetObjectBytes via fake curl failed: " + e)
+	}
+
+	// Missing curl binary should return a clear error
+	let badClient = S3Client.New(cfg).WithCurlPath(dir + "/nonexistent_curl_bin")
+	if let .Ok(_) = badClient.GetObjectBytes("bkt", "obj.bin") {
+		t.Fail("expected missing curl binary to fail")
+	}
+}
+
+@Bench
+fun BenchS3SigV4Sign(b: ^testing.Bench) {
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Host", "examplebucket.s3.amazonaws.com")
+	hdrs.Set("Range", "bytes=0-9")
+	let q: List[QueryParam] = [QueryParam.New("prefix", "logs/2026/"), QueryParam.New("list-type", "2"), QueryParam.New("max-keys", "1000")]
+	let req = SigV4Request{
+		method: "GET"
+		path: "/logs/2026/app.log"
+		query: q
+		headers: hdrs
+		payloadHash: EMPTY_SHA256_HEX
+		accessKey: AWS_TEST_ACCESS_KEY
+		secretKey: AWS_TEST_SECRET_KEY
+		sessionToken: ""
+		region: "us-east-1"
+		service: "s3"
+		amzDate: AWS_TEST_DATE
+	}
+	b.Iter(() => {
+		match SignRequest(req) {
+			.Ok(r) => b.Keep(r.signature.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchS3ListObjectsV2Xml200(b: ^testing.Bench) {
+	let sb = StringBuilder.New()
+	sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bench-bucket</Name><Prefix>data/</Prefix><KeyCount>200</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>")
+	var i: I64 = 0
+	for i < 200 {
+		sb.Append("<Contents><Key>data/item_")
+		sb.AppendI64(i)
+		sb.Append(".bin</Key><LastModified>2026-04-01T00:00:00.000Z</LastModified><ETag>&quot;d41d8cd98f00b204e9800998ecf8427e&quot;</ETag><Size>4096</Size><StorageClass>STANDARD</StorageClass></Contents>")
+		i += 1
+	}
+	sb.Append("</ListBucketResult>")
+	let xml = sb.Build()
+	b.SetBytes(xml.Len())
+	b.Iter(() => {
+		match ParseListObjectsV2Xml(xml) {
+			.Ok(r) => b.Keep(r.contents.Len())
+			.Err(_) => {}
+		}
+	})
 }
