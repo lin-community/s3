@@ -1,6 +1,6 @@
 [package]
 name = "s3"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.19.1"
 entry = "src"
 description = "Pure-Lin S3-compatible object storage client with AWS Signature Version 4 signing, presigned URLs, and XML response parsing."
