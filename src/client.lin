@@ -433,7 +433,13 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 			keepAliveOk: false
 		}, emptyLeft))
 	}
-	let bodyEnd = if hasContentLen && bodyStart + contentLen < buf.Len() { bodyStart + contentLen } else { buf.Len() }
+	if hasContentLen {
+		let received = buf.Len() - bodyStart
+		if received < contentLen {
+			return .Err("s3: truncated HTTP response body (Content-Length " + I64ToString(contentLen) + ", received " + I64ToString(received) + ")")
+		}
+	}
+	let bodyEnd = if hasContentLen { bodyStart + contentLen } else { buf.Len() }
 	let body = SliceBytesToList(buf, bodyStart, bodyEnd)
 	let emptyLeft: List[U8] = []
 	.Ok(.(RawHttpResponse{
@@ -523,7 +529,6 @@ fun SendHttpsCurlRaw(curlBin: String, method: String, fullUrl: String, headers: 
 	cmd.Arg(fullUrl)
 
 	let out = match cmd.Output() {
-
 		.Ok(o) => o
 		.Err(e) => return .Err("s3: failed to execute curl (" + exe + "): " + e.ToString())
 	}
@@ -581,9 +586,9 @@ fun FormatS3RawError(resp: RawHttpResponse) -> String {
 pub struct S3Client {
 	pub config: S3Config
 	pub timeoutMs: I64
-	keepAlive: Bool
-	curlPath: String
-	pool: List[PooledTcpConn]
+	keepAlive: Bool = true
+	curlPath: String = "curl"
+	pool: List[PooledTcpConn] = []
 }
 
 def S3Client {
