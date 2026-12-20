@@ -1,0 +1,1162 @@
+//! Pure-Lin AWS Signature Version 4 (SigV4) signer, S3 presigned URL generator,
+//! endpoint URL router (path-style & virtual-hosted-style), and S3 XML parser.
+//!
+//! This core module only depends on `std.hash` and has zero OS or networking dependencies.
+
+import std.hash
+
+/// AWS Signature Version 4 algorithm identifier.
+pub const SIGV4_ALGORITHM: String = "AWS4-HMAC-SHA256"
+
+/// Default AWS service identifier for S3-compatible object storage.
+pub const DEFAULT_SERVICE: String = "s3"
+
+/// Payload hash constant for unsigned/streaming payloads and presigned URLs.
+pub const UNSIGNED_PAYLOAD: String = "UNSIGNED-PAYLOAD"
+
+/// SHA-256 hex digest of the empty string `""`.
+pub const EMPTY_SHA256_HEX: String = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// Maximum presigned URL validity duration allowed by AWS SigV4 (7 days = 604800 seconds).
+pub const MAX_PRESIGN_EXPIRES: I64 = 604800
+
+// --- Pure-Lin Byte / String / Crypto Helpers ---
+
+fun StringToBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < s.Len() {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+fun BytesToString(bytes: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		sb.AppendByte(bytes[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Encodes raw bytes as a lowercase hexadecimal string.
+pub fun BytesToHex(bytes: List[U8]) -> String {
+	let hex = "0123456789abcdef"
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let v = bytes[i] as I64
+		sb.AppendByte(hex.ByteAt(v >> 4 & 15))
+		sb.AppendByte(hex.ByteAt(v & 15))
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Computes the lowercase hex SHA-256 digest of `data` via `std.hash`.
+pub fun Sha256Hex(data: String) -> String {
+	hash.Sha256Hex(data)
+}
+
+/// Computes RFC 2104 HMAC-SHA256 of `msg` using raw `key` bytes (returns 32 bytes).
+pub fun HmacSha256Bytes(key: List[U8], msg: String) -> List[U8] {
+	let blockSize: I64 = 64
+	var kPrime: List[U8] = []
+	if key.Len() > blockSize {
+		kPrime = hash.Sha256Bytes(BytesToString(key))
+	} else {
+		var ki: I64 = 0
+		for ki < key.Len() {
+			kPrime.Push(key[ki])
+			ki += 1
+		}
+	}
+	for kPrime.Len() < blockSize {
+		kPrime.Push(0 as U8)
+	}
+
+	let inner = StringBuilder.New()
+	var i: I64 = 0
+	for i < blockSize {
+		inner.AppendByte(kPrime[i] ^ 0x36 as U8)
+		i += 1
+	}
+	inner.Append(msg)
+	let innerHash = hash.Sha256Bytes(inner.Build())
+
+	let outer = StringBuilder.New()
+	i = 0
+	for i < blockSize {
+		outer.AppendByte(kPrime[i] ^ 0x5c as U8)
+		i += 1
+	}
+	var hi: I64 = 0
+	for hi < innerHash.Len() {
+		outer.AppendByte(innerHash[hi])
+		hi += 1
+	}
+	hash.Sha256Bytes(outer.Build())
+}
+
+/// Computes RFC 2104 HMAC-SHA256 of `msg` using raw `key` bytes as a 64-char lowercase hex string.
+pub fun HmacSha256Hex(key: List[U8], msg: String) -> String {
+	BytesToHex(HmacSha256Bytes(key, msg))
+}
+
+fun AsciiToLower(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			sb.AppendByte(b + 32 as U8)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun AsciiToUpper(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'a' && b <= b'z' {
+			sb.AppendByte(b - 32 as U8)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun IsAsciiSpace(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fun TrimSpaces(s: String) -> String {
+	var a: I64 = 0
+	var b = s.Len()
+	for a < b && IsAsciiSpace(s.ByteAt(a)) {
+		a += 1
+	}
+	for b > a && IsAsciiSpace(s.ByteAt(b - 1)) {
+		b -= 1
+	}
+	s.Slice(a, b)
+}
+
+/// AWS SigV4 Trimall: trims leading/trailing spaces and collapses sequential internal whitespace to a single space.
+fun TrimAllHeaderValue(s: String) -> String {
+	let t = TrimSpaces(s)
+	let sb = StringBuilder.New()
+	var prevSpace = false
+	var i: I64 = 0
+	for i < t.Len() {
+		let b = t.ByteAt(i)
+		if b == b' ' || b == b'\t' {
+			if !prevSpace {
+				sb.AppendByte(b' ')
+				prevSpace = true
+			}
+		} else {
+			sb.AppendByte(b)
+			prevSpace = false
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun CompareStrings(a: String, b: String) -> I64 {
+	let minLen = if a.Len() < b.Len() { a.Len() } else { b.Len() }
+	var i: I64 = 0
+	for i < minLen {
+		let ba = a.ByteAt(i) as I64
+		let bb = b.ByteAt(i) as I64
+		if ba < bb { return -1 }
+		if ba > bb { return 1 }
+		i += 1
+	}
+	if a.Len() < b.Len() { return -1 }
+	if a.Len() > b.Len() { return 1 }
+	0
+}
+
+fun SortStrings(items: List[String]) -> List[String] {
+	let out: List[String] = []
+	var i: I64 = 0
+	for i < items.Len() {
+		out.Push(items[i])
+		var j = out.Len() - 1
+		for j > 0 && CompareStrings(out[j - 1], out[j]) > 0 {
+			let tmp = out[j - 1]
+			out.Set(j - 1, out[j])
+			out.Set(j, tmp)
+			j -= 1
+		}
+		i += 1
+	}
+	out
+}
+
+fun FindSubstringFrom(s: String, needle: String, start: I64) -> I64 {
+	let nLen = needle.Len()
+	if nLen == 0 { return start }
+	if start < 0 || start + nLen > s.Len() { return -1 }
+	let limit = s.Len() - nLen
+	var i = start
+	for i <= limit {
+		var ok = true
+		var j: I64 = 0
+		for j < nLen {
+			if s.ByteAt(i + j) != needle.ByteAt(j) {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok { return i }
+		i += 1
+	}
+	-1
+}
+
+fun ParseI64Strict(s: String) -> ?I64 {
+	let t = TrimSpaces(s)
+	if t.Len() == 0 { return .None }
+	var neg = false
+	var i: I64 = 0
+	if t.ByteAt(0) == b'-' {
+		neg = true
+		i = 1
+	} else if t.ByteAt(0) == b'+' {
+		i = 1
+	}
+	if i >= t.Len() { return .None }
+	var acc: I64 = 0
+	for i < t.Len() {
+		let c = t.ByteAt(i)
+		if c < b'0' || c > b'9' { return .None }
+		acc = acc * 10 + (c - b'0') as I64
+		i += 1
+	}
+	if neg {
+		.Some(-acc)
+	} else {
+		.Some(acc)
+	}
+}
+
+fun Pad2(v: I64) -> String {
+	if v < 10 { return "0" + I64ToString(v) }
+	I64ToString(v)
+}
+
+fun Pad4(v: I64) -> String {
+	if v < 10 { return "000" + I64ToString(v) }
+	if v < 100 { return "00" + I64ToString(v) }
+	if v < 1000 { return "0" + I64ToString(v) }
+	I64ToString(v)
+}
+
+/// Converts a Unix UTC timestamp in seconds into AWS ISO-8601 basic format (`YYYYMMDDTHHMMSSZ`).
+///
+/// Uses Howard Hinnant's exact civil-from-days algorithm (accurate across leap years and centuries).
+pub fun FormatAmzDate(unixSeconds: I64) -> String {
+	var days = unixSeconds / 86400
+	var rem = unixSeconds % 86400
+	if rem < 0 {
+		rem += 86400
+		days -= 1
+	}
+	let hour = rem / 3600
+	let minute = rem % 3600 / 60
+	let second = rem % 60
+
+	let z = days + 719468
+	let era = if z >= 0 { z } else { z - 146096 } / 146097
+	let doe = z - era * 146097
+	let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+	var y = yoe + era * 400
+	let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+	let mp = (5 * doy + 2) / 153
+	let d = doy - (153 * mp + 2) / 5 + 1
+	let m = mp + if mp < 10 { 3 } else { -9 }
+	if m <= 2 {
+		y += 1
+	}
+
+	let sb = StringBuilder.New()
+	sb.Append(Pad4(y))
+	sb.Append(Pad2(m))
+	sb.Append(Pad2(d))
+	sb.AppendByte(b'T')
+	sb.Append(Pad2(hour))
+	sb.Append(Pad2(minute))
+	sb.Append(Pad2(second))
+	sb.AppendByte(b'Z')
+	sb.Build()
+}
+
+// --- RFC 3986 S3 URI & Query Canonicalization ---
+
+fun IsUnreservedRfc3986(b: U8) -> Bool {
+	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'-' || b == b'_' || b == b'.' || b == b'~'
+}
+
+/// Percent-encodes `input` per AWS SigV4 / RFC 3986 rules (uppercase `%XX`).
+///
+/// When `encodeSlash` is `false`, `'/'` characters are preserved for S3 Canonical URI paths.
+pub fun UriEncode(input: String, encodeSlash: Bool) -> String {
+	let hex = "0123456789ABCDEF"
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < input.Len() {
+		let b = input.ByteAt(i)
+		if IsUnreservedRfc3986(b) || !encodeSlash && b == b'/' {
+			sb.AppendByte(b)
+		} else {
+			let v = b as I64
+			sb.AppendByte(b'%')
+			sb.AppendByte(hex.ByteAt(v >> 4 & 15))
+			sb.AppendByte(hex.ByteAt(v & 15))
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Canonicalizes an S3 URI path (ensuring leading `/` and RFC 3986 encoding each segment without encoding `/`).
+pub fun CanonicalUri(path: String) -> String {
+	if path == "" { return "/" }
+	let normalized = if path.ByteAt(0) == b'/' { path } else { "/" + path }
+	UriEncode(normalized, false)
+}
+
+/// A single URL query parameter key-value pair.
+pub struct QueryParam {
+	pub key: String
+	pub value: String
+}
+
+def QueryParam {
+	/// Constructs a `QueryParam`.
+	pub fun New(key: String, value: String) -> QueryParam {
+		QueryParam{ key: key; value: value }
+	}
+}
+
+/// Encodes and sorts `params` into an AWS SigV4 Canonical Query String (`k1=v1&k2=v2`).
+pub fun CanonicalQueryString(params: List[QueryParam]) -> String {
+	if params.Len() == 0 { return "" }
+	let encoded: List[QueryParam] = []
+	var i: I64 = 0
+	for i < params.Len() {
+		encoded.Push(QueryParam{
+			key: UriEncode(params[i].key, true)
+			value: UriEncode(params[i].value, true)
+		})
+		var j = encoded.Len() - 1
+		for j > 0 {
+			let cmpK = CompareStrings(encoded[j - 1].key, encoded[j].key)
+			let swap = cmpK > 0 || cmpK == 0 && CompareStrings(encoded[j - 1].value, encoded[j].value) > 0
+			if !swap { break }
+			let tmp = encoded[j - 1]
+			encoded.Set(j - 1, encoded[j])
+			encoded.Set(j, tmp)
+			j -= 1
+		}
+		i += 1
+	}
+	let sb = StringBuilder.New()
+	i = 0
+	for i < encoded.Len() {
+		if i > 0 {
+			sb.AppendByte(b'&')
+		}
+		sb.Append(encoded[i].key)
+		sb.AppendByte(b'=')
+		sb.Append(encoded[i].value)
+		i += 1
+	}
+	sb.Build()
+}
+
+// --- AWS SigV4 Signer & Presigner ---
+
+/// Input parameters for AWS Signature Version 4 request signing.
+pub struct SigV4Request {
+	pub method: String
+	pub path: String
+	pub query: List[QueryParam]
+	pub headers: Map[String, String]
+	pub payloadHash: String
+	pub accessKey: String
+	pub secretKey: String
+	pub sessionToken: String
+	pub region: String
+	pub service: String
+	pub amzDate: String
+}
+
+/// Complete AWS SigV4 signing artifacts for inspecting, verifying, or transmitting signed requests.
+pub struct SigV4Result {
+	pub canonicalRequest: String
+	pub stringToSign: String
+	pub credentialScope: String
+	pub signedHeaders: String
+	pub signature: String
+	pub authorizationHeader: String
+	pub amzDate: String
+	pub payloadHash: String
+	pub headers: Map[String, String]
+}
+
+/// Derives the 32-byte AWS SigV4 signing key (`HMAC("AWS4"+secret -> date -> region -> service -> "aws4_request")`).
+pub fun DeriveSigningKey(secretKey: String, dateStamp: String, region: String, service: String) -> List[U8] {
+	let kSecret = StringToBytes("AWS4" + secretKey)
+	let kDate = HmacSha256Bytes(kSecret, dateStamp)
+	let kRegion = HmacSha256Bytes(kDate, region)
+	let kService = HmacSha256Bytes(kRegion, service)
+	HmacSha256Bytes(kService, "aws4_request")
+}
+
+fun ValidateAmzDate(amzDate: String) -> Unit ! String {
+	if amzDate.Len() != 16 || amzDate.ByteAt(8) != b'T' || amzDate.ByteAt(15) != b'Z' {
+		return .Err("s3: invalid amzDate format (expected YYYYMMDDTHHMMSSZ): " + amzDate)
+	}
+	.Ok(.())
+}
+
+fun BuildCanonicalHeaders(headers: Map[String, String]) -> struct(String, String) {
+	let normalized: Map[String, String] = [:]
+	let rawKeys = headers.Keys()
+	var i: I64 = 0
+	for i < rawKeys.Len() {
+		let rk = rawKeys[i]
+		let lk = TrimSpaces(AsciiToLower(rk))
+		let v = TrimAllHeaderValue(headers.GetOr(rk, ""))
+		if lk != "" {
+			if normalized.Has(lk) {
+				normalized.Set(lk, normalized.GetOr(lk, "") + "," + v)
+			} else {
+				normalized.Set(lk, v)
+			}
+		}
+		i += 1
+	}
+
+	let sortedKeys = SortStrings(normalized.Keys())
+	let canonSb = StringBuilder.New()
+	let signedSb = StringBuilder.New()
+	i = 0
+	for i < sortedKeys.Len() {
+		let k = sortedKeys[i]
+		canonSb.Append(k)
+		canonSb.AppendByte(b':')
+		canonSb.Append(normalized.GetOr(k, ""))
+		canonSb.AppendByte(b'\n')
+		if i > 0 {
+			signedSb.AppendByte(b';')
+		}
+		signedSb.Append(k)
+		i += 1
+	}
+	.(canonSb.Build(), signedSb.Build())
+}
+
+/// Signs an HTTP request using AWS Signature Version 4 (`Authorization` header mode).
+///
+/// Automatically ensures `x-amz-date`, `x-amz-content-sha256`, and (if non-empty) `x-amz-security-token`
+/// are present in the signed headers unless already provided.
+pub fun SignRequest(req: SigV4Request) -> SigV4Result ! String {
+	try ValidateAmzDate(req.amzDate)
+	let service = if req.service == "" { DEFAULT_SERVICE } else { req.service }
+	let dateStamp = req.amzDate.Slice(0, 8)
+	let payloadHash = if req.payloadHash == "" { EMPTY_SHA256_HEX } else { req.payloadHash }
+	let method = AsciiToUpper(TrimSpaces(req.method))
+	if method == "" { return .Err("s3: HTTP method cannot be empty") }
+
+	// Copy caller headers and normalize required x-amz-* headers without duplicating case variants.
+	let hdrs: Map[String, String] = [:]
+	var hasAmzDate = false
+	var hasContentSha = false
+	var hasSecToken = false
+	let keys = req.headers.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		let lk = AsciiToLower(TrimSpaces(k))
+		if lk == "x-amz-date" {
+			hasAmzDate = true
+		}
+		if lk == "x-amz-content-sha256" {
+			hasContentSha = true
+		}
+		if lk == "x-amz-security-token" {
+			hasSecToken = true
+		}
+		hdrs.Set(k, req.headers.GetOr(k, ""))
+		i += 1
+	}
+	if !hasAmzDate {
+		hdrs.Set("X-Amz-Date", req.amzDate)
+	}
+	if !hasContentSha {
+		hdrs.Set("X-Amz-Content-Sha256", payloadHash)
+	}
+	if req.sessionToken != "" && !hasSecToken {
+		hdrs.Set("X-Amz-Security-Token", req.sessionToken)
+	}
+
+	let canonUri = CanonicalUri(req.path)
+	let canonQuery = CanonicalQueryString(req.query)
+	let hdrPair = BuildCanonicalHeaders(hdrs)
+	let canonHeaders = hdrPair.0
+	let signedHeaders = hdrPair.1
+
+	let crSb = StringBuilder.New()
+	crSb.Append(method)
+	crSb.AppendByte(b'\n')
+	crSb.Append(canonUri)
+	crSb.AppendByte(b'\n')
+	crSb.Append(canonQuery)
+	crSb.AppendByte(b'\n')
+	crSb.Append(canonHeaders)
+	crSb.AppendByte(b'\n')
+	crSb.Append(signedHeaders)
+	crSb.AppendByte(b'\n')
+	crSb.Append(payloadHash)
+	let canonicalRequest = crSb.Build()
+
+	let credentialScope = dateStamp + "/" + req.region + "/" + service + "/aws4_request"
+	let stsSb = StringBuilder.New()
+	stsSb.Append(SIGV4_ALGORITHM)
+	stsSb.AppendByte(b'\n')
+	stsSb.Append(req.amzDate)
+	stsSb.AppendByte(b'\n')
+	stsSb.Append(credentialScope)
+	stsSb.AppendByte(b'\n')
+	stsSb.Append(Sha256Hex(canonicalRequest))
+	let stringToSign = stsSb.Build()
+
+	let signingKey = DeriveSigningKey(req.secretKey, dateStamp, req.region, service)
+	let signature = HmacSha256Hex(signingKey, stringToSign)
+	let authHeader = SIGV4_ALGORITHM + " Credential=" + req.accessKey + "/" + credentialScope + ",SignedHeaders=" + signedHeaders + ",Signature=" + signature
+
+	hdrs.Set("Authorization", authHeader)
+
+	.Ok(SigV4Result{
+		canonicalRequest: canonicalRequest
+		stringToSign: stringToSign
+		credentialScope: credentialScope
+		signedHeaders: signedHeaders
+		signature: signature
+		authorizationHeader: authHeader
+		amzDate: req.amzDate
+		payloadHash: payloadHash
+		headers: hdrs
+	})
+}
+
+// --- S3 Configuration & URL Routing ---
+
+/// S3-compatible object storage endpoint & credential configuration.
+///
+/// Works with AWS S3, MinIO, Cloudflare R2, Aliyun OSS, and other S3-compatible services.
+pub struct S3Config {
+	pub endpoint: String
+	pub region: String
+	pub accessKey: String
+	pub secretKey: String
+	pub sessionToken: String
+	pub pathStyle: Bool
+	pub service: String
+}
+
+def S3Config {
+	/// Creates a generic `S3Config` targeting `endpoint` (defaults to path-style `false`, service `"s3"`).
+	pub fun New(endpoint: String, region: String, accessKey: String, secretKey: String) -> S3Config {
+		S3Config{
+			endpoint: endpoint
+			region: region
+			accessKey: accessKey
+			secretKey: secretKey
+			sessionToken: ""
+			pathStyle: false
+			service: DEFAULT_SERVICE
+		}
+	}
+
+	/// Creates an `S3Config` for AWS S3 (`https://s3.<region>.amazonaws.com`, virtual-hosted style).
+
+	pub fun Aws(region: String, accessKey: String, secretKey: String) -> S3Config {
+		let ep = if region == "us-east-1" { "https://s3.amazonaws.com" } else { "https://s3." + region + ".amazonaws.com" }
+		S3Config{
+			endpoint: ep
+			region: region
+			accessKey: accessKey
+			secretKey: secretKey
+			sessionToken: ""
+			pathStyle: false
+			service: DEFAULT_SERVICE
+		}
+	}
+
+	/// Creates an `S3Config` for MinIO (path-style addressing, default region `"us-east-1"`).
+
+	pub fun Minio(endpoint: String, accessKey: String, secretKey: String) -> S3Config {
+		S3Config{
+			endpoint: endpoint
+			region: "us-east-1"
+			accessKey: accessKey
+			secretKey: secretKey
+			sessionToken: ""
+			pathStyle: true
+			service: DEFAULT_SERVICE
+		}
+	}
+
+	/// Creates an `S3Config` for Cloudflare R2 (`https://<accountId>.r2.cloudflarestorage.com`, region `"auto"`, path-style).
+
+	pub fun R2(accountId: String, accessKey: String, secretKey: String) -> S3Config {
+		S3Config{
+			endpoint: "https://" + accountId + ".r2.cloudflarestorage.com"
+			region: "auto"
+			accessKey: accessKey
+			secretKey: secretKey
+			sessionToken: ""
+			pathStyle: true
+			service: DEFAULT_SERVICE
+		}
+	}
+
+	/// Creates an `S3Config` for Aliyun OSS S3-compatible endpoint (`https://oss-<region>.aliyuncs.com`, virtual-hosted style).
+
+	pub fun AliyunOss(region: String, accessKey: String, secretKey: String) -> S3Config {
+		S3Config{
+			endpoint: "https://oss-" + region + ".aliyuncs.com"
+			region: region
+			accessKey: accessKey
+			secretKey: secretKey
+			sessionToken: ""
+			pathStyle: false
+			service: DEFAULT_SERVICE
+		}
+	}
+
+	/// Returns a copy of this config with a temporary STS `sessionToken`.
+
+	pub fun WithSessionToken(self, token: String) -> S3Config {
+		S3Config{
+			endpoint: self.endpoint
+			region: self.region
+			accessKey: self.accessKey
+			secretKey: self.secretKey
+			sessionToken: token
+			pathStyle: self.pathStyle
+			service: self.service
+		}
+	}
+
+	/// Returns a copy of this config with explicit `pathStyle` routing (`true` for path-style, `false` for virtual-hosted).
+
+	pub fun WithPathStyle(self, pathStyle: Bool) -> S3Config {
+		S3Config{
+			endpoint: self.endpoint
+			region: self.region
+			accessKey: self.accessKey
+			secretKey: self.secretKey
+			sessionToken: self.sessionToken
+			pathStyle: pathStyle
+			service: self.service
+		}
+	}
+}
+
+/// Resolved HTTP target for an S3 bucket/object operation.
+pub struct RequestTarget {
+	pub scheme: String
+	pub host: String
+	pub port: I64
+	pub hostHeader: String
+	pub rawPath: String
+	pub encodedPath: String
+	pub baseUrl: String
+}
+
+/// Resolves an `S3Config`, `bucket`, and `key` into a concrete HTTP target (path-style or virtual-hosted-style).
+pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> RequestTarget ! String {
+	let ep = TrimSpaces(cfg.endpoint)
+	var scheme = ""
+	var rest = ""
+	var defaultPort: I64 = 80
+	if ep.StartsWith("https://") {
+		scheme = "https"
+		rest = ep.Slice(8, ep.Len())
+		defaultPort = 443
+	} else if ep.StartsWith("http://") {
+		scheme = "http"
+		rest = ep.Slice(7, ep.Len())
+		defaultPort = 80
+	} else {
+		return .Err("s3: endpoint must start with http:// or https://")
+	}
+
+	var slash = rest.Len()
+	var i: I64 = 0
+	for i < rest.Len() {
+		if rest.ByteAt(i) == b'/' {
+			slash = i
+			break
+		}
+		i += 1
+	}
+	let authority = rest.Slice(0, slash)
+	if authority.Len() == 0 { return .Err("s3: empty host in endpoint") }
+
+	// Optional endpoint base path (strip trailing slash)
+	var basePath = if slash < rest.Len() { rest.Slice(slash, rest.Len()) } else { "" }
+	for basePath.Len() > 0 && basePath.ByteAt(basePath.Len() - 1) == b'/' {
+		basePath = basePath.Slice(0, basePath.Len() - 1)
+	}
+
+	var colon: I64 = -1
+	var ci: I64 = 0
+	for ci < authority.Len() {
+		if authority.ByteAt(ci) == b':' {
+			colon = ci
+			break
+		}
+		ci += 1
+	}
+	let epHost = if colon >= 0 { authority.Slice(0, colon) } else { authority }
+	let port = if colon >= 0 {
+		match ParseI64Strict(authority.Slice(colon + 1, authority.Len())) {
+			.Some(p) => p
+			.None => return .Err("s3: invalid port in endpoint")
+		}
+	} else {
+		defaultPort
+	}
+	if port <= 0 || port > 65535 {
+		return .Err("s3: endpoint port out of range (1..65535)")
+	}
+
+	var cleanKey = key
+	for cleanKey.Len() > 0 && cleanKey.ByteAt(0) == b'/' {
+		cleanKey = cleanKey.Slice(1, cleanKey.Len())
+	}
+
+	var targetHost = epHost
+	var rawPath = basePath
+	if cfg.pathStyle {
+		if bucket != "" {
+			rawPath = rawPath + "/" + bucket
+		}
+		if cleanKey != "" {
+			rawPath = rawPath + "/" + cleanKey
+		}
+	} else {
+		if bucket != "" {
+			targetHost = bucket + "." + epHost
+		}
+		if cleanKey != "" {
+			rawPath = rawPath + "/" + cleanKey
+		}
+	}
+	if rawPath == "" {
+		rawPath = "/"
+	}
+
+	let encodedPath = CanonicalUri(rawPath)
+	let hostHeader = if port != defaultPort { targetHost + ":" + I64ToString(port) } else { targetHost }
+	let baseUrl = scheme + "://" + hostHeader + encodedPath
+
+	.Ok(RequestTarget{
+		scheme: scheme
+		host: targetHost
+		port: port
+		hostHeader: hostHeader
+		rawPath: rawPath
+		encodedPath: encodedPath
+		baseUrl: baseUrl
+	})
+}
+
+/// Generates an AWS SigV4 presigned URL at explicit UTC timestamp `amzDate` (`YYYYMMDDTHHMMSSZ`).
+pub fun PresignUrlAt(cfg: S3Config, method: String, bucket: String, key: String, extraQuery: List[QueryParam], expiresSeconds: I64, amzDate: String) -> String ! String {
+	try ValidateAmzDate(amzDate)
+	if expiresSeconds <= 0 || expiresSeconds > MAX_PRESIGN_EXPIRES {
+		return .Err("s3: presign expiresSeconds must be in 1..604800")
+	}
+	let target = try ResolveRequestTarget(cfg, bucket, key)
+	let service = if cfg.service == "" { DEFAULT_SERVICE } else { cfg.service }
+	let dateStamp = amzDate.Slice(0, 8)
+	let credScope = dateStamp + "/" + cfg.region + "/" + service + "/aws4_request"
+	let upperMethod = AsciiToUpper(TrimSpaces(method))
+
+	let query: List[QueryParam] = []
+	var qi: I64 = 0
+	for qi < extraQuery.Len() {
+		query.Push(extraQuery[qi])
+		qi += 1
+	}
+	query.Push(QueryParam.New("X-Amz-Algorithm", SIGV4_ALGORITHM))
+	query.Push(QueryParam.New("X-Amz-Credential", cfg.accessKey + "/" + credScope))
+	query.Push(QueryParam.New("X-Amz-Date", amzDate))
+	query.Push(QueryParam.New("X-Amz-Expires", I64ToString(expiresSeconds)))
+	query.Push(QueryParam.New("X-Amz-SignedHeaders", "host"))
+	if cfg.sessionToken != "" {
+		query.Push(QueryParam.New("X-Amz-Security-Token", cfg.sessionToken))
+	}
+
+	let canonQuery = CanonicalQueryString(query)
+	let canonHeaders = "host:" + target.hostHeader + "\n"
+	let signedHeaders = "host"
+
+	let crSb = StringBuilder.New()
+	crSb.Append(upperMethod)
+	crSb.AppendByte(b'\n')
+	crSb.Append(target.encodedPath)
+	crSb.AppendByte(b'\n')
+	crSb.Append(canonQuery)
+	crSb.AppendByte(b'\n')
+	crSb.Append(canonHeaders)
+	crSb.AppendByte(b'\n')
+	crSb.Append(signedHeaders)
+	crSb.AppendByte(b'\n')
+	crSb.Append(UNSIGNED_PAYLOAD)
+	let canonicalRequest = crSb.Build()
+
+	let stsSb = StringBuilder.New()
+	stsSb.Append(SIGV4_ALGORITHM)
+	stsSb.AppendByte(b'\n')
+	stsSb.Append(amzDate)
+	stsSb.AppendByte(b'\n')
+	stsSb.Append(credScope)
+	stsSb.AppendByte(b'\n')
+	stsSb.Append(Sha256Hex(canonicalRequest))
+	let stringToSign = stsSb.Build()
+
+	let signingKey = DeriveSigningKey(cfg.secretKey, dateStamp, cfg.region, service)
+	let signature = HmacSha256Hex(signingKey, stringToSign)
+
+	.Ok(target.baseUrl + "?" + canonQuery + "&X-Amz-Signature=" + signature)
+}
+
+/// Generates a deterministic AWS SigV4 presigned `GET` URL at UTC timestamp `amzDate`.
+pub fun PresignGetAt(cfg: S3Config, bucket: String, key: String, expiresSeconds: I64, amzDate: String) -> String ! String {
+	let empty: List[QueryParam] = []
+	PresignUrlAt(cfg, "GET", bucket, key, empty, expiresSeconds, amzDate)
+}
+
+/// Generates a deterministic AWS SigV4 presigned `PUT` URL at UTC timestamp `amzDate`.
+pub fun PresignPutAt(cfg: S3Config, bucket: String, key: String, expiresSeconds: I64, amzDate: String) -> String ! String {
+	let empty: List[QueryParam] = []
+	PresignUrlAt(cfg, "PUT", bucket, key, empty, expiresSeconds, amzDate)
+}
+
+// --- Pure-Lin S3 XML Parser (`ListBucketResult` & `Error`) ---
+
+/// Metadata for a single object returned by S3 `ListObjectsV2`.
+pub struct ObjectInfo {
+	pub key: String
+	pub lastModified: String
+	pub etag: String
+	pub size: I64
+	pub storageClass: String
+}
+
+/// Parsed response for S3 `ListObjectsV2` (`<ListBucketResult>`).
+pub struct ListObjectsResult {
+	pub name: String
+	pub prefix: String
+	pub delimiter: String
+	pub keyCount: I64
+	pub maxKeys: I64
+	pub isTruncated: Bool
+	pub continuationToken: String
+	pub nextContinuationToken: String
+	pub contents: List[ObjectInfo]
+	pub commonPrefixes: List[String]
+}
+
+/// Parsed S3 XML error payload (`<Error>`).
+pub struct S3Error {
+	pub statusCode: I64
+	pub code: String
+	pub message: String
+	pub resource: String
+	pub requestId: String
+	pub hostId: String
+}
+
+def S3Error: ToString {
+	pub fun ToString(self) -> String {
+		let sb = StringBuilder.New()
+		sb.Append("s3 error (HTTP ")
+		sb.AppendI64(self.statusCode)
+		if self.code != "" {
+			sb.Append(" ")
+			sb.Append(self.code)
+		}
+		sb.Append("): ")
+		if self.message != "" {
+			sb.Append(self.message)
+		} else {
+			sb.Append("request failed")
+		}
+		if self.requestId != "" {
+			sb.Append(" [RequestId=")
+			sb.Append(self.requestId)
+			sb.Append("]")
+		}
+		sb.Build()
+	}
+}
+
+fun AppendUtf8CodePoint(sb: StringBuilder, cp: I64) {
+	if cp < 0 { return }
+	if cp <= 0x7F {
+		sb.AppendByte(cp as U8)
+	} else if cp <= 0x7FF {
+		sb.AppendByte((0xC0 | cp >> 6) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else if cp <= 0xFFFF {
+		sb.AppendByte((0xE0 | cp >> 12) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else if cp <= 0x10FFFF {
+		sb.AppendByte((0xF0 | cp >> 18) as U8)
+		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	}
+}
+
+fun ParseHexI64(s: String) -> ?I64 {
+	if s.Len() == 0 { return .None }
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let c = s.ByteAt(i)
+		var d: I64 = -1
+		if c >= b'0' && c <= b'9' {
+			d = (c - b'0') as I64
+		} else if c >= b'a' && c <= b'f' {
+			d = (c - b'a') as I64 + 10
+		} else if c >= b'A' && c <= b'F' {
+			d = (c - b'A') as I64 + 10
+		}
+		if d < 0 { return .None }
+		acc = acc * 16 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+/// Unescapes standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#NN;`, `&#xHH;`).
+pub fun XmlUnescape(s: String) -> String {
+	let sb = StringBuilder.New()
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		if s.ByteAt(i) == b'&' {
+			let semi = FindSubstringFrom(s, ";", i + 1)
+			if semi > i + 1 && semi - i <= 12 {
+				let ent = s.Slice(i + 1, semi)
+				if ent == "amp" {
+					sb.AppendByte(b'&')
+					i = semi + 1
+					continue
+				} else if ent == "lt" {
+					sb.AppendByte(b'<')
+					i = semi + 1
+					continue
+				} else if ent == "gt" {
+					sb.AppendByte(b'>')
+					i = semi + 1
+					continue
+				} else if ent == "quot" {
+					sb.AppendByte(b'"')
+					i = semi + 1
+					continue
+				} else if ent == "apos" {
+					sb.AppendByte(b'\'')
+					i = semi + 1
+					continue
+				} else if ent.Len() >= 2 && ent.ByteAt(0) == b'#' {
+					let parsed = if ent.ByteAt(1) == b'x' || ent.ByteAt(1) == b'X' { ParseHexI64(ent.Slice(2, ent.Len())) } else { ParseI64Strict(ent.Slice(1, ent.Len())) }
+					if let .Some(cp) = parsed {
+						AppendUtf8CodePoint(sb, cp)
+						i = semi + 1
+						continue
+					}
+				}
+			}
+		}
+		sb.AppendByte(s.ByteAt(i))
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Finds the start/end byte offsets of the inner content of an XML element `<tag ...>inner</tag>` from `fromPos`.
+/// Returns `.Some(.(innerStart, innerEnd, afterCloseTag))` or `.None`.
+fun FindXmlTagRange(xml: String, tag: String, fromPos: I64) -> ?struct(I64, I64, I64) {
+	let openPrefix = "<" + tag
+	let closeTag = "</" + tag + ">"
+	let n = xml.Len()
+	var search = fromPos
+	for search < n {
+		let idx = FindSubstringFrom(xml, openPrefix, search)
+		if idx < 0 { return .None }
+		let afterName = idx + openPrefix.Len()
+		if afterName >= n { return .None }
+		let nextCh = xml.ByteAt(afterName)
+		// Match `<tag>`, `<tag ...>`, or `<tag/>` (do not match `<tagExtra>`)
+		if nextCh != b'>' && nextCh != b' ' && nextCh != b'\t' && nextCh != b'\r' && nextCh != b'\n' && nextCh != b'/' {
+			search = afterName
+			continue
+		}
+		let gt = FindSubstringFrom(xml, ">", afterName)
+		if gt < 0 { return .None }
+		// Self-closing tag `<tag/>` -> empty inner content
+		if gt > afterName && xml.ByteAt(gt - 1) == b'/' {
+			return .Some(.(gt, gt, gt + 1))
+		}
+		let innerStart = gt + 1
+		let closeIdx = FindSubstringFrom(xml, closeTag, innerStart)
+		if closeIdx < 0 { return .None }
+		return .Some(.(innerStart, closeIdx, closeIdx + closeTag.Len()))
+	}
+	.None
+}
+
+fun ExtractXmlText(xml: String, tag: String) -> String {
+	match FindXmlTagRange(xml, tag, 0) {
+		.Some(r) => XmlUnescape(xml.Slice(r.0, r.1))
+		.None => ""
+	}
+}
+
+fun StripXmlBlocks(xml: String, tag: String) -> String {
+	let sb = StringBuilder.New()
+	var pos: I64 = 0
+	let openPrefix = "<" + tag
+	for pos < xml.Len() {
+		match FindXmlTagRange(xml, tag, pos) {
+			.Some(r) => {
+				let startIdx = FindSubstringFrom(xml, openPrefix, pos)
+				if startIdx >= pos {
+					sb.Append(xml.Slice(pos, startIdx))
+				}
+				pos = r.2
+			}
+			.None => {
+				sb.Append(xml.Slice(pos, xml.Len()))
+				break
+			}
+		}
+	}
+	sb.Build()
+}
+
+/// Parses an S3 `ListObjectsV2` XML response body (`<ListBucketResult>`).
+pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! String {
+	let rootRange = match FindXmlTagRange(xml, "ListBucketResult", 0) {
+		.Some(r) => r
+		.None => return .Err("s3: missing <ListBucketResult> element in XML response")
+	}
+	let body = xml.Slice(rootRange.0, rootRange.1)
+
+	// Strip nested <Contents> and <CommonPrefixes> blocks so top-level fields work in any XML element order.
+	let topLevel = StripXmlBlocks(StripXmlBlocks(body, "Contents"), "CommonPrefixes")
+
+	let name = ExtractXmlText(topLevel, "Name")
+	let prefix = ExtractXmlText(topLevel, "Prefix")
+	let delimiter = ExtractXmlText(topLevel, "Delimiter")
+	let keyCount = ParseI64Strict(ExtractXmlText(topLevel, "KeyCount")) ?? 0
+	let maxKeys = ParseI64Strict(ExtractXmlText(topLevel, "MaxKeys")) ?? 0
+	let isTruncated = AsciiToLower(TrimSpaces(ExtractXmlText(topLevel, "IsTruncated"))) == "true"
+	let continuationToken = ExtractXmlText(topLevel, "ContinuationToken")
+	let nextContinuationToken = ExtractXmlText(topLevel, "NextContinuationToken")
+
+	let contents: List[ObjectInfo] = []
+	var pos: I64 = 0
+	for {
+		match FindXmlTagRange(body, "Contents", pos) {
+			.Some(r) => {
+				let itemXml = body.Slice(r.0, r.1)
+				let key = ExtractXmlText(itemXml, "Key")
+				let lastModified = ExtractXmlText(itemXml, "LastModified")
+				let etag = ExtractXmlText(itemXml, "ETag")
+				let size = ParseI64Strict(ExtractXmlText(itemXml, "Size")) ?? 0
+				let storageClass = ExtractXmlText(itemXml, "StorageClass")
+				contents.Push(ObjectInfo{
+					key: key
+					lastModified: lastModified
+					etag: etag
+					size: size
+					storageClass: storageClass
+				})
+				pos = r.2
+			}
+			.None => break
+		}
+	}
+
+	let commonPrefixes: List[String] = []
+	pos = 0
+	for {
+		match FindXmlTagRange(body, "CommonPrefixes", pos) {
+			.Some(r) => {
+				let cpXml = body.Slice(r.0, r.1)
+				let p = ExtractXmlText(cpXml, "Prefix")
+				if p != "" {
+					commonPrefixes.Push(p)
+				}
+				pos = r.2
+			}
+			.None => break
+		}
+	}
+
+	.Ok(ListObjectsResult{
+		name: name
+		prefix: prefix
+		delimiter: delimiter
+		keyCount: keyCount
+		maxKeys: maxKeys
+		isTruncated: isTruncated
+		continuationToken: continuationToken
+		nextContinuationToken: nextContinuationToken
+		contents: contents
+		commonPrefixes: commonPrefixes
+	})
+}
+
+/// Parses an S3 XML `<Error>` response body.
+pub fun ParseErrorXml(xml: String, statusCode: I64) -> S3Error ! String {
+	let rootRange = match FindXmlTagRange(xml, "Error", 0) {
+		.Some(r) => r
+		.None => return .Err("s3: missing <Error> element in XML response")
+	}
+	let body = xml.Slice(rootRange.0, rootRange.1)
+	.Ok(S3Error{
+		statusCode: statusCode
+		code: ExtractXmlText(body, "Code")
+		message: ExtractXmlText(body, "Message")
+		resource: ExtractXmlText(body, "Resource")
+		requestId: ExtractXmlText(body, "RequestId")
+		hostId: ExtractXmlText(body, "HostId")
+	})
+}

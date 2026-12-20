@@ -1,0 +1,559 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.http
+import std.net
+import std.testing
+
+const AWS_TEST_ACCESS_KEY: String = "AKIAIOSFODNN7EXAMPLE"
+const AWS_TEST_SECRET_KEY: String = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+const AWS_TEST_DATE: String = "20130524T000000Z"
+
+@Test
+fun TestAwsSigV4OfficialVectors(t: ^testing.Test) {
+	// Vector 1: AWS S3 SigV4 Official Example - GET /test.txt with Range header
+	let h1: Map[String, String] = [:]
+	h1.Set("Host", "examplebucket.s3.amazonaws.com")
+	h1.Set("Range", "bytes=0-9")
+	let emptyQ: List[QueryParam] = []
+
+	let r1 = match SignRequest(SigV4Request{
+		method: "GET"
+		path: "/test.txt"
+		query: emptyQ
+		headers: h1
+		payloadHash: EMPTY_SHA256_HEX
+		accessKey: AWS_TEST_ACCESS_KEY
+		secretKey: AWS_TEST_SECRET_KEY
+		sessionToken: ""
+		region: "us-east-1"
+		service: "s3"
+		amzDate: AWS_TEST_DATE
+	}) {
+
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	t.Equal(r1.signedHeaders, "host;range;x-amz-content-sha256;x-amz-date")
+	t.Equal(Sha256Hex(r1.canonicalRequest), "7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972")
+	t.Equal(r1.signature, "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+	t.Equal(r1.authorizationHeader, "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+
+	// Vector 2: AWS S3 SigV4 Official Example - PUT /test$file.text with payload
+	let payload2 = "Welcome to Amazon S3."
+	let payload2Hash = Sha256Hex(payload2)
+	t.Equal(payload2Hash, "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072")
+
+	let h2: Map[String, String] = [:]
+	h2.Set("Host", "examplebucket.s3.amazonaws.com")
+	h2.Set("Date", "Fri, 24 May 2013 00:00:00 GMT")
+	h2.Set("x-amz-storage-class", "REDUCED_REDUNDANCY")
+
+	let r2 = match SignRequest(SigV4Request{
+		method: "PUT"
+		path: "/test$file.text"
+		query: emptyQ
+		headers: h2
+		payloadHash: payload2Hash
+		accessKey: AWS_TEST_ACCESS_KEY
+		secretKey: AWS_TEST_SECRET_KEY
+		sessionToken: ""
+		region: "us-east-1"
+		service: "s3"
+		amzDate: AWS_TEST_DATE
+	}) {
+
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	t.Equal(r2.signedHeaders, "date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class")
+	t.Equal(r2.signature, "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd")
+
+	// Vector 3: AWS S3 SigV4 Official Example - GET Bucket Lifecycle (`?lifecycle`)
+	let h3: Map[String, String] = [:]
+	h3.Set("Host", "examplebucket.s3.amazonaws.com")
+	let q3: List[QueryParam] = [QueryParam.New("lifecycle", "")]
+	let r3 = match SignRequest(SigV4Request{
+		method: "GET"
+		path: "/"
+		query: q3
+		headers: h3
+		payloadHash: EMPTY_SHA256_HEX
+		accessKey: AWS_TEST_ACCESS_KEY
+		secretKey: AWS_TEST_SECRET_KEY
+		sessionToken: ""
+		region: "us-east-1"
+		service: "s3"
+		amzDate: AWS_TEST_DATE
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(r3.signature, "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543")
+
+	// Vector 4: AWS S3 SigV4 Official Example - GET Bucket List Objects (`?max-keys=2&prefix=J`)
+	// Pass query params intentionally out of order to verify canonical query sorting
+	let q4: List[QueryParam] = [QueryParam.New("prefix", "J"), QueryParam.New("max-keys", "2")]
+	let r4 = match SignRequest(SigV4Request{
+		method: "GET"
+		path: "/"
+		query: q4
+		headers: h3
+		payloadHash: EMPTY_SHA256_HEX
+		accessKey: AWS_TEST_ACCESS_KEY
+		secretKey: AWS_TEST_SECRET_KEY
+		sessionToken: ""
+		region: "us-east-1"
+		service: "s3"
+		amzDate: AWS_TEST_DATE
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(r4.signature, "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")
+
+	// Vector 5: AWS S3 SigV4 Official Example - Presigned GET URL (`test.txt`, expires=86400)
+	let cfg = S3Config.Aws("us-east-1", AWS_TEST_ACCESS_KEY, AWS_TEST_SECRET_KEY)
+	let presigned = match PresignGetAt(cfg, "examplebucket", "test.txt", 86400, AWS_TEST_DATE) {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(presigned, "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404")
+}
+
+@Test
+fun TestPresignPutSessionTokenAndCalendar(t: ^testing.Test) {
+	// Verify UTC calendar formatting across epoch, leap years, and non-leap centuries
+	t.Equal(FormatAmzDate(0), "19700101T000000Z")
+	t.Equal(FormatAmzDate(1369353600), "20130524T000000Z")
+	t.Equal(FormatAmzDate(951782400), "20000229T000000Z") // 2000 leap day
+	t.Equal(FormatAmzDate(1709210096), "20240229T123456Z") // 2024 leap day
+	t.Equal(FormatAmzDate(4107542400), "21000301T000000Z") // 2100 is not a leap year
+
+	// Verify CanonicalQueryString duplicate-key value tie-breaking
+	let dupQ: List[QueryParam] = [QueryParam.New("tag", "z"), QueryParam.New("tag", "a"), QueryParam.New("alpha", "1")]
+	t.Equal(CanonicalQueryString(dupQ), "alpha=1&tag=a&tag=z")
+
+	// Verify URI encoding rules (RFC 3986 + S3 slash preservation)
+	t.Equal(UriEncode("/a b/c+d~e_f-g.h/$100%", false), "/a%20b/c%2Bd~e_f-g.h/%24100%25")
+	t.Equal(UriEncode("a/b", true), "a%2Fb")
+
+	// Verify PresignPut with path-style MinIO + STS session token
+	let minioCfg = S3Config.Minio("http://127.0.0.1:9000", "minioadmin", "miniosecret").WithSessionToken("tok/123+abc")
+	let putUrl = match PresignPutAt(minioCfg, "uploads", "dir/my file.bin", 3600, "20260401T120000Z") {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(putUrl.StartsWith("http://127.0.0.1:9000/uploads/dir/my%20file.bin?"), "path-style URL prefix mismatch: " + putUrl)
+	t.Assert(putUrl.Contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"), "missing algorithm")
+	t.Assert(putUrl.Contains("X-Amz-Expires=3600"), "missing expires")
+	t.Assert(putUrl.Contains("X-Amz-Security-Token=tok%2F123%2Babc"), "missing encoded security token")
+	t.Assert(putUrl.Contains("&X-Amz-Signature="), "missing signature")
+
+	// Reject out-of-range presign expiry & bad date format
+	if let .Ok(_) = PresignGetAt(minioCfg, "b", "k", 0, AWS_TEST_DATE) {
+		t.Fail("expected 0s expires to fail")
+	}
+	if let .Ok(_) = PresignGetAt(minioCfg, "b", "k", 604801, AWS_TEST_DATE) {
+		t.Fail("expected >7 day expires to fail")
+	}
+	if let .Ok(_) = PresignGetAt(minioCfg, "b", "k", 60, "2013-05-24") {
+		t.Fail("expected malformed amzDate to fail")
+	}
+
+	// Verify Trimall header whitespace normalization & UNSIGNED-PAYLOAD with session token
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Host", "s3.local")
+	hdrs.Set("X-Custom-Meta", "  hello    world\t\tlin  ")
+	let emptyQ: List[QueryParam] = []
+	let signed = match SignRequest(SigV4Request{
+		method: "POST"
+		path: "/bucket/obj"
+		query: emptyQ
+		headers: hdrs
+		payloadHash: UNSIGNED_PAYLOAD
+		accessKey: "ak"
+		secretKey: "sk"
+		sessionToken: "sts-token"
+		region: "ap-northeast-1"
+		service: "s3"
+		amzDate: "20260101T000000Z"
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(signed.signedHeaders, "host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-custom-meta")
+	t.Assert(signed.canonicalRequest.Contains("x-custom-meta:hello world lin\n"), "Trimall whitespace normalization failed")
+	t.Assert(signed.canonicalRequest.EndsWith("\nUNSIGNED-PAYLOAD"), "UNSIGNED-PAYLOAD missing in canonical request")
+}
+
+@Test
+fun TestEndpointRoutingPathStyleVsVirtualHosted(t: ^testing.Test) {
+	// 1. AWS S3 us-west-2 (virtual-hosted)
+	let awsCfg = S3Config.Aws("us-west-2", "ak", "sk")
+	let tAws = match ResolveRequestTarget(awsCfg, "my-bucket", "folder/a b.txt") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(tAws.scheme, "https")
+	t.Equal(tAws.host, "my-bucket.s3.us-west-2.amazonaws.com")
+	t.Equal(tAws.port, 443)
+	t.Equal(tAws.hostHeader, "my-bucket.s3.us-west-2.amazonaws.com")
+	t.Equal(tAws.encodedPath, "/folder/a%20b.txt")
+	t.Equal(tAws.baseUrl, "https://my-bucket.s3.us-west-2.amazonaws.com/folder/a%20b.txt")
+
+	// 2. MinIO on custom port (path-style)
+	let minioCfg = S3Config.Minio("http://127.0.0.1:9000", "ak", "sk")
+	let tMinio = match ResolveRequestTarget(minioCfg, "assets", "/img/logo.png") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(tMinio.scheme, "http")
+	t.Equal(tMinio.host, "127.0.0.1")
+	t.Equal(tMinio.port, 9000)
+	t.Equal(tMinio.hostHeader, "127.0.0.1:9000")
+	t.Equal(tMinio.encodedPath, "/assets/img/logo.png")
+	t.Equal(tMinio.baseUrl, "http://127.0.0.1:9000/assets/img/logo.png")
+
+	// 3. Cloudflare R2 (path-style, region=auto)
+	let r2Cfg = S3Config.R2("acct123", "ak", "sk")
+	t.Equal(r2Cfg.region, "auto")
+	let tR2 = match ResolveRequestTarget(r2Cfg, "media", "clip.mp4") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(tR2.baseUrl, "https://acct123.r2.cloudflarestorage.com/media/clip.mp4")
+
+	// 4. Aliyun OSS (virtual-hosted)
+	let ossCfg = S3Config.AliyunOss("cn-hangzhou", "ak", "sk")
+	let tOss = match ResolveRequestTarget(ossCfg, "data-lake", "2026/report.csv") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(tOss.baseUrl, "https://data-lake.oss-cn-hangzhou.aliyuncs.com/2026/report.csv")
+
+	// Invalid endpoints rejected
+	if let .Ok(_) = ResolveRequestTarget(S3Config.New("ftp://s3.local", "us-east-1", "a", "b"), "b", "k") {
+		t.Fail("expected ftp:// endpoint to fail")
+	}
+	if let .Ok(_) = ResolveRequestTarget(S3Config.New("http://127.0.0.1:99999", "us-east-1", "a", "b"), "b", "k") {
+		t.Fail("expected port 99999 to fail")
+	}
+}
+
+@Test
+fun TestXmlListObjectsV2AndErrorParsing(t: ^testing.Test) {
+	let listXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n" + "  <Name>my-bucket</Name>\n" + "  <Prefix>logs/</Prefix>\n" + "  <Delimiter>/</Delimiter>\n" + "  <KeyCount>2</KeyCount>\n" + "  <MaxKeys>1000</MaxKeys>\n" + "  <IsTruncated>true</IsTruncated>\n" + "  <ContinuationToken>prev-tok</ContinuationToken>\n" + "  <NextContinuationToken>next-tok-99</NextContinuationToken>\n" + "  <Contents>\n" + "    <Key>logs/app &amp; web.log</Key>\n" + "    <LastModified>2026-03-15T10:20:30.000Z</LastModified>\n" + "    <ETag>&quot;d41d8cd98f00b204e9800998ecf8427e&quot;</ETag>\n" + "    <Size>4096</Size>\n" + "    <StorageClass>STANDARD</StorageClass>\n" + "  </Contents>\n" + "  <Contents>\n" + "    <Key>logs/o&#39;clock&lt;1&gt;.txt</Key>\n" + "    <LastModified>2026-03-16T00:00:00.000Z</LastModified>\n" + "    <ETag>&quot;abc123&quot;</ETag>\n" + "    <Size>512</Size>\n" + "    <StorageClass>GLACIER</StorageClass>\n" + "  </Contents>\n" + "  <CommonPrefixes><Prefix>logs/2025/</Prefix></CommonPrefixes>\n" + "  <CommonPrefixes><Prefix>logs/2026/</Prefix></CommonPrefixes>\n" + "</ListBucketResult>"
+
+	let res = match ParseListObjectsV2Xml(listXml) {
+
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	t.Equal(res.name, "my-bucket")
+	t.Equal(res.prefix, "logs/")
+	t.Equal(res.delimiter, "/")
+	t.Equal(res.keyCount, 2)
+	t.Equal(res.maxKeys, 1000)
+	t.Equal(res.isTruncated, true)
+	t.Equal(res.continuationToken, "prev-tok")
+	t.Equal(res.nextContinuationToken, "next-tok-99")
+	t.Equal(res.contents.Len(), 2)
+	t.Equal(res.contents[0].key, "logs/app & web.log")
+	t.Equal(res.contents[0].lastModified, "2026-03-15T10:20:30.000Z")
+	t.Equal(res.contents[0].etag, "\"d41d8cd98f00b204e9800998ecf8427e\"")
+	t.Equal(res.contents[0].size, 4096)
+	t.Equal(res.contents[0].storageClass, "STANDARD")
+	t.Equal(res.contents[1].key, "logs/o'clock<1>.txt")
+	t.Equal(res.contents[1].size, 512)
+	t.Equal(res.contents[1].storageClass, "GLACIER")
+	t.Equal(res.commonPrefixes.Len(), 2)
+	t.Equal(res.commonPrefixes[0], "logs/2025/")
+	t.Equal(res.commonPrefixes[1], "logs/2026/")
+
+	// MinIO/RustFS element order: <NextContinuationToken> and <IsTruncated> appearing after <Contents>/<CommonPrefixes>
+	let reorderedXml = "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">" + "<Name>bkt</Name><Prefix>p/</Prefix>" + "<Contents><Key>p/a.txt</Key><Size>5</Size></Contents>" + "<CommonPrefixes><Prefix>p/sub/</Prefix></CommonPrefixes>" + "<KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated>" + "<NextContinuationToken>tok-after</NextContinuationToken>" + "</ListBucketResult>"
+	let reorderedRes = match ParseListObjectsV2Xml(reorderedXml) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(reorderedRes.prefix, "p/")
+	t.Equal(reorderedRes.isTruncated, true)
+	t.Equal(reorderedRes.nextContinuationToken, "tok-after")
+	t.Equal(reorderedRes.commonPrefixes.Len(), 1)
+	t.Equal(reorderedRes.commonPrefixes[0], "p/sub/")
+
+	// Empty bucket with self-closing <Prefix/>
+	let emptyXml = "<ListBucketResult><Name>empty-bkt</Name><Prefix/><KeyCount>0</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>"
+	let emptyRes = match ParseListObjectsV2Xml(emptyXml) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(emptyRes.name, "empty-bkt")
+	t.Equal(emptyRes.prefix, "")
+	t.Equal(emptyRes.isTruncated, false)
+	t.Equal(emptyRes.contents.Len(), 0)
+	t.Equal(emptyRes.commonPrefixes.Len(), 0)
+
+	// S3 Error XML parsing
+	let errXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + "<Error>\n" + "  <Code>NoSuchKey</Code>\n" + "  <Message>The specified key does not exist.</Message>\n" + "  <Resource>/my-bucket/missing.txt</Resource>\n" + "  <RequestId>REQ4442587FB7D0A2F9</RequestId>\n" + "  <HostId>HostXYZ123==</HostId>\n" + "</Error>"
+	let s3Err = match ParseErrorXml(errXml, 404) {
+		.Ok(e) => e
+		.Err(msg) => {
+			t.Fail(msg)
+			return
+		}
+	}
+	t.Equal(s3Err.statusCode, 404)
+	t.Equal(s3Err.code, "NoSuchKey")
+	t.Equal(s3Err.message, "The specified key does not exist.")
+	t.Equal(s3Err.resource, "/my-bucket/missing.txt")
+	t.Equal(s3Err.requestId, "REQ4442587FB7D0A2F9")
+	t.Equal(s3Err.hostId, "HostXYZ123==")
+	t.Assert(s3Err.ToString().Contains("HTTP 404 NoSuchKey"), "S3Error.ToString mismatch: " + s3Err.ToString())
+
+	// Malformed XML rejected
+	if let .Ok(_) = ParseListObjectsV2Xml("<NotS3/>") {
+		t.Fail("expected missing ListBucketResult to fail")
+	}
+	if let .Ok(_) = ParseErrorXml("plain text error", 500) {
+		t.Fail("expected non-XML error to fail")
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+fun MockS3HandleRequest(req: http.Request) -> http.Response {
+	// Verify every incoming request has AWS SigV4 headers
+	let auth = GetHeaderCI(req.headers, "authorization")
+	let amzDate = GetHeaderCI(req.headers, "x-amz-date")
+	let contentSha = GetHeaderCI(req.headers, "x-amz-content-sha256")
+	if !auth.StartsWith("AWS4-HMAC-SHA256 Credential=AKIA_LOCAL/") || amzDate.Len() != 16 || contentSha.Len() != 64 {
+		let errXml = "<Error><Code>AccessDenied</Code><Message>Missing or invalid SigV4 headers</Message><RequestId>MOCK-ERR-1</RequestId></Error>"
+		return http.Response.New(403, "Forbidden", errXml)
+	}
+
+	if req.method == "PUT" && req.path == "/photos" {
+		return http.Response.New(200, "OK", "")
+	}
+	if req.method == "PUT" && req.path == "/photos/2026/hello%20world.txt" {
+		if req.body != "Hello Lin S3!" {
+			return http.Response.New(400, "Bad Request", "<Error><Code>InvalidDigest</Code><Message>Body mismatch</Message></Error>")
+		}
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("ETag", "\"etag-hello-1\"")
+		return http.Response{
+			status: 200
+			statusText: "OK"
+			headers: hdrs
+			body: ""
+		}
+	}
+	if req.method == "HEAD" && req.path == "/photos/2026/hello%20world.txt" {
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "text/plain")
+		hdrs.Set("Content-Length", "13")
+		hdrs.Set("ETag", "\"etag-hello-1\"")
+		hdrs.Set("Last-Modified", "Wed, 01 Apr 2026 00:00:00 GMT")
+		return http.Response{
+			status: 200
+			statusText: "OK"
+			headers: hdrs
+			body: ""
+		}
+	}
+	if req.method == "GET" && req.path == "/photos/2026/hello%20world.txt" {
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "text/plain")
+		hdrs.Set("ETag", "\"etag-hello-1\"")
+		return http.Response{
+			status: 200
+			statusText: "OK"
+			headers: hdrs
+			body: "Hello Lin S3!"
+		}
+	}
+	if req.method == "GET" && req.path == "/photos?delimiter=%2F&list-type=2&max-keys=10&prefix=2026%2F" {
+		let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" + "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">" + "<Name>photos</Name><Prefix>2026/</Prefix><Delimiter>/</Delimiter>" + "<KeyCount>1</KeyCount><MaxKeys>10</MaxKeys><IsTruncated>false</IsTruncated>" + "<Contents><Key>2026/hello world.txt</Key><LastModified>2026-04-01T00:00:00.000Z</LastModified>" + "<ETag>&quot;etag-hello-1&quot;</ETag><Size>13</Size><StorageClass>STANDARD</StorageClass></Contents>" + "<CommonPrefixes><Prefix>2026/raw/</Prefix></CommonPrefixes>" + "</ListBucketResult>"
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "application/xml")
+		return http.Response{
+			status: 200
+			statusText: "OK"
+			headers: hdrs
+			body: xml
+		}
+	}
+	if req.method == "DELETE" && (req.path == "/photos/2026/hello%20world.txt" || req.path == "/photos") {
+		let hdrs: Map[String, String] = [:]
+		return http.Response{
+			status: 204
+			statusText: "No Content"
+			headers: hdrs
+			body: ""
+		}
+	}
+
+	let notFoundXml = "<Error><Code>NoSuchKey</Code><Message>Object not found</Message><Resource>" + req.path + "</Resource><RequestId>REQ-404</RequestId></Error>"
+	http.Response.New(404, "Not Found", notFoundXml)
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestS3ClientLoopbackMockServer(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("mock S3 listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+
+	let srvTask = spawn {
+
+		var i: I64 = 0
+		for i < 8 {
+			_ = http.ServeOne(listener, MockS3HandleRequest)
+			i += 1
+		}
+		listener.Close()
+		0
+	}
+
+	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AKIA_LOCAL", "SECRET_LOCAL")
+	let client = S3Client.New(cfg)
+
+	// 1. CreateBucket
+	if let .Err(e) = client.CreateBucket("photos") {
+		t.Fail("CreateBucket failed: " + e)
+	}
+
+	// 2. PutObject
+	match client.PutObject("photos", "2026/hello world.txt", "Hello Lin S3!", "text/plain") {
+		.Ok(out) => t.Equal(out.etag, "\"etag-hello-1\"")
+		.Err(e) => t.Fail("PutObject failed: " + e)
+	}
+
+	// 3. HeadObject
+	match client.HeadObject("photos", "2026/hello world.txt") {
+		.Ok(meta) => {
+			t.Equal(meta.contentType, "text/plain")
+			t.Equal(meta.contentLength, 13)
+			t.Equal(meta.etag, "\"etag-hello-1\"")
+			t.Equal(meta.lastModified, "Wed, 01 Apr 2026 00:00:00 GMT")
+		}
+		.Err(e) => t.Fail("HeadObject failed: " + e)
+	}
+
+	// 4. GetObject
+	match client.GetObject("photos", "2026/hello world.txt") {
+		.Ok(obj) => {
+			t.Equal(obj.body, "Hello Lin S3!")
+			t.Equal(obj.contentType, "text/plain")
+			t.Equal(obj.etag, "\"etag-hello-1\"")
+			t.Equal(obj.contentLength, 13)
+		}
+		.Err(e) => t.Fail("GetObject failed: " + e)
+	}
+
+	// 5. ListObjectsV2
+	match client.ListObjectsV2("photos", "2026/", "/", 10, "") {
+		.Ok(list) => {
+			t.Equal(list.name, "photos")
+			t.Equal(list.contents.Len(), 1)
+			t.Equal(list.contents[0].key, "2026/hello world.txt")
+			t.Equal(list.contents[0].size, 13)
+			t.Equal(list.commonPrefixes.Len(), 1)
+			t.Equal(list.commonPrefixes[0], "2026/raw/")
+		}
+		.Err(e) => t.Fail("ListObjectsV2 failed: " + e)
+	}
+
+	// 6. GetObject missing -> S3 XML 404 NoSuchKey error
+	match client.GetObject("photos", "missing.txt") {
+		.Ok(_) => t.Fail("expected 404 NoSuchKey error")
+		.Err(msg) => {
+			t.Assert(msg.Contains("NoSuchKey"), "expected NoSuchKey in error: " + msg)
+			t.Assert(msg.Contains("REQ-404"), "expected RequestId in error: " + msg)
+		}
+	}
+
+	// 7. DeleteObject
+	if let .Err(e) = client.DeleteObject("photos", "2026/hello world.txt") {
+		t.Fail("DeleteObject failed: " + e)
+	}
+
+	// 8. DeleteBucket
+	if let .Err(e) = client.DeleteBucket("photos") {
+		t.Fail("DeleteBucket failed: " + e)
+	}
+
+	// 9. Live PresignGet & PresignPut using wall-clock NowAmzDate()
+	match client.PresignGet("photos", "2026/hello world.txt", 300) {
+		.Ok(u) => {
+			t.Assert(u.Contains("/photos/2026/hello%20world.txt?"), "live presign GET path mismatch: " + u)
+			t.Assert(u.Contains("X-Amz-Expires=300"), "live presign GET expires mismatch")
+			t.Assert(u.Contains("&X-Amz-Signature="), "live presign GET signature missing")
+		}
+		.Err(e) => t.Fail("PresignGet failed: " + e)
+	}
+	match client.PresignPut("photos", "upload.bin", 600) {
+		.Ok(u) => {
+			t.Assert(u.Contains("/photos/upload.bin?"), "live presign PUT path mismatch: " + u)
+			t.Assert(u.Contains("X-Amz-Expires=600"), "live presign PUT expires mismatch")
+		}
+		.Err(e) => t.Fail("PresignPut failed: " + e)
+	}
+
+	// 10. Chunked transfer-encoding decoder sanity check
+	match DecodeChunkedBody("5\r\nHello\r\n8\r\n Lin S3!\r\n0\r\n\r\n") {
+		.Ok(s) => t.Equal(s, "Hello Lin S3!")
+		.Err(e) => t.Fail("DecodeChunkedBody failed: " + e)
+	}
+
+	_ = srvTask.Join()
+}

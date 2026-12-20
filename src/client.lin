@@ -1,0 +1,468 @@
+//! Networked S3-compatible HTTP/HTTPS client (`S3Client`) built on `std.net` and `std.http`.
+//!
+//! Available on all targets with `BuildTarget.HAS_NET`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.fs
+import std.http
+import std.net
+import std.os
+import std.time
+
+/// Returns the current UTC wall-clock timestamp formatted for AWS SigV4 (`YYYYMMDDTHHMMSSZ`).
+pub fun NowAmzDate() -> String {
+	FormatAmzDate(time.SystemTime.Now().UnixSeconds())
+}
+
+pub struct GetObjectOutput {
+	pub body: String
+	pub contentType: String
+	pub etag: String
+	pub contentLength: I64
+	pub lastModified: String
+	pub headers: Map[String, String]
+}
+
+pub struct PutObjectOutput {
+	pub etag: String
+	pub headers: Map[String, String]
+}
+
+pub struct HeadObjectOutput {
+	pub contentType: String
+	pub etag: String
+	pub contentLength: I64
+	pub lastModified: String
+	pub headers: Map[String, String]
+}
+
+/// Output returned by `S3Client.GetObject`.
+
+/// Output returned by `S3Client.PutObject`.
+
+/// Output returned by `S3Client.HeadObject`.
+
+fun GetHeaderCI(headers: Map[String, String], lowerName: String) -> String {
+	let keys = headers.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		if AsciiToLower(TrimSpaces(k)) == lowerName { return headers.GetOr(k, "") }
+		i += 1
+	}
+	""
+}
+
+fun DecodeChunkedBody(raw: String) -> String ! String {
+	let sb = StringBuilder.New()
+	var pos: I64 = 0
+	let n = raw.Len()
+	for pos < n {
+		let crlf = FindSubstringFrom(raw, "\r\n", pos)
+		if crlf < 0 {
+			return .Err("s3: malformed chunked transfer-encoding (missing CRLF)")
+		}
+		var sizeHex = raw.Slice(pos, crlf)
+		let semi = FindSubstringFrom(sizeHex, ";", 0)
+		if semi >= 0 {
+			sizeHex = sizeHex.Slice(0, semi)
+		}
+		let chunkSize = match ParseHexI64(TrimSpaces(sizeHex)) {
+			.Some(sz) => sz
+			.None => return .Err("s3: invalid chunk size in chunked response")
+		}
+		pos = crlf + 2
+		if chunkSize == 0 { break }
+		if pos + chunkSize > n { return .Err("s3: truncated chunk payload") }
+		sb.Append(raw.Slice(pos, pos + chunkSize))
+		pos += chunkSize
+		if pos + 2 <= n && raw.Slice(pos, pos + 2) == "\r\n" {
+			pos += 2
+		}
+	}
+	.Ok(sb.Build())
+}
+
+fun SendAllTcp(conn: net.TcpStream, data: String) -> Unit ! String {
+	var offset: I64 = 0
+	for offset < data.Len() {
+		let sent = try conn.Send(data.Slice(offset, data.Len()))
+		if sent <= 0 { return .Err("s3: tcp connection closed during send") }
+		offset += sent
+	}
+	.Ok(.())
+}
+
+fun ReadHttpResponse(var conn: net.TcpStream, isHead: Bool, timeoutMs: I64) -> http.Response ! String {
+	conn.SetReadTimeoutMs(if timeoutMs > 0 { timeoutMs } else { 15000 })
+	let sb = StringBuilder.New()
+	var sep: I64 = -1
+	var headerParsed = false
+	var status: I64 = 0
+	var hasContentLen = false
+	var contentLen: I64 = 0
+	var isChunked = false
+
+	for {
+		match conn.Recv(16384) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 { break }
+				sb.Append(chunk)
+				let cur = sb.Build()
+				if !headerParsed {
+					sep = FindSubstringFrom(cur, "\r\n\r\n", 0)
+					if sep >= 0 {
+						headerParsed = true
+						let headResp = try http.ParseResponse(cur.Slice(0, sep + 4))
+						status = headResp.status
+						let clStr = GetHeaderCI(headResp.headers, "content-length")
+						if clStr != "" {
+							if let .Some(cl) = ParseI64Strict(clStr) {
+								hasContentLen = true
+								contentLen = cl
+							}
+						}
+						let te = AsciiToLower(GetHeaderCI(headResp.headers, "transfer-encoding"))
+						if FindSubstringFrom(te, "chunked", 0) >= 0 {
+							isChunked = true
+						}
+						let noBody = isHead || status == 204 || status == 304 || status >= 100 && status < 200
+						if noBody {
+							return .Ok(http.Response{
+								status: headResp.status
+								statusText: headResp.statusText
+								headers: headResp.headers
+								body: ""
+							})
+						}
+					}
+				}
+				if headerParsed {
+					let bodyLen = cur.Len() - (sep + 4)
+					if hasContentLen && bodyLen >= contentLen { break }
+					if isChunked && FindSubstringFrom(cur, "\r\n0\r\n\r\n", sep) >= 0 { break }
+				}
+			}
+			.Err(e) => {
+				if !headerParsed { return .Err("s3: http recv failed: " + e) }
+				break
+			}
+		}
+	}
+
+	let raw = sb.Build()
+	if raw.Len() == 0 { return .Err("s3: empty HTTP response from server") }
+	var resp = try http.ParseResponse(raw)
+	if isChunked {
+		resp.body = try DecodeChunkedBody(resp.body)
+	} else if hasContentLen && resp.body.Len() > contentLen {
+		resp.body = resp.body.Slice(0, contentLen)
+	}
+	.Ok(resp)
+}
+
+fun EscapeShellDoubleQuoted(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'\\' || b == b'"' || b == b'$' || b == b'`' {
+			sb.AppendByte(b'\\')
+		}
+		sb.AppendByte(b)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun SendHttpsCurl(method: String, fullUrl: String, headers: Map[String, String], body: String) -> http.Response ! String {
+	_ = fs.EnsureDir(".lin/tmp")
+	let stamp = I64ToString(time.NowNanos())
+	let outPath = ".lin/tmp/lin_s3_resp_" + stamp + ".tmp"
+	let bodyPath = ".lin/tmp/lin_s3_body_" + stamp + ".tmp"
+
+	let cmd = StringBuilder.New()
+	cmd.Append("curl -sS -i")
+	if method == "HEAD" {
+		cmd.Append(" --head")
+	} else {
+		cmd.Append(" -X ")
+		cmd.Append(method)
+	}
+	cmd.Append(" -o \"")
+	cmd.Append(outPath)
+	cmd.Append("\"")
+
+	let keys = SortStrings(headers.Keys())
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		let v = headers.GetOr(k, "")
+		cmd.Append(" -H \"")
+		cmd.Append(EscapeShellDoubleQuoted(k + ": " + v))
+		cmd.Append("\"")
+		i += 1
+	}
+
+	if body.Len() > 0 {
+		_ = fs.WriteText(bodyPath, body)
+		cmd.Append(" --data-binary \"@")
+		cmd.Append(bodyPath)
+		cmd.Append("\"")
+	}
+	cmd.Append(" \"")
+	cmd.Append(EscapeShellDoubleQuoted(fullUrl))
+	cmd.Append("\"")
+
+	let rc = os.RunCmd(cmd.Build())
+	if body.Len() > 0 {
+		_ = fs.Remove(bodyPath)
+	}
+	if rc != 0 {
+		_ = fs.Remove(outPath)
+		return .Err("s3: HTTPS request failed (curl exit " + I64ToString(rc) + ")")
+	}
+	let raw = fs.ReadText(outPath).Ok() ?? ""
+	_ = fs.Remove(outPath)
+	if raw.Len() == 0 { return .Err("s3: empty HTTPS response") }
+	// Skip intermediate 100 Continue or redirect header blocks if present.
+	var start: I64 = 0
+	for {
+		let nextSep = FindSubstringFrom(raw, "\r\n\r\n", start)
+		if nextSep < 0 { break }
+		let after = nextSep + 4
+		if after + 5 <= raw.Len() && raw.Slice(after, after + 5) == "HTTP/" {
+			start = after
+			continue
+		}
+		break
+	}
+	http.ParseResponse(raw.Slice(start, raw.Len()))
+}
+
+fun FormatS3HttpError(resp: http.Response) -> String {
+	if let .Ok(s3Err) = ParseErrorXml(resp.body, resp.status) {
+		return s3Err.ToString()
+	}
+	"s3: HTTP " + I64ToString(resp.status) + " " + resp.statusText
+}
+
+pub struct S3Client {
+	pub config: S3Config
+	pub timeoutMs: I64
+}
+
+def S3Client {
+	/// High-level S3-compatible object storage client supporting AWS S3, MinIO, Cloudflare R2, and Aliyun OSS.
+
+	/// Creates a new `S3Client` from `config` with a default 15-second socket timeout.
+	pub fun New(config: S3Config) -> S3Client {
+		S3Client{ config: config; timeoutMs: 15000 }
+	}
+
+	/// Generates an AWS SigV4 presigned `GET` URL valid for `expiresSeconds` (1..604800).
+
+	pub fun PresignGet(self, bucket: String, key: String, expiresSeconds: I64) -> String ! String {
+		PresignGetAt(self.config, bucket, key, expiresSeconds, NowAmzDate())
+	}
+
+	/// Generates an AWS SigV4 presigned `PUT` URL valid for `expiresSeconds` (1..604800).
+
+	pub fun PresignPut(self, bucket: String, key: String, expiresSeconds: I64) -> String ! String {
+		PresignPutAt(self.config, bucket, key, expiresSeconds, NowAmzDate())
+	}
+
+	/// Signs and executes an S3 HTTP/HTTPS request, returning the raw `std.http.Response`.
+
+	pub fun DoSignedRequest(self, method: String, bucket: String, key: String, query: List[QueryParam], extraHeaders: Map[String, String], body: String) -> http.Response ! String {
+		let target = try ResolveRequestTarget(self.config, bucket, key)
+		let upperMethod = AsciiToUpper(TrimSpaces(method))
+		let amzDate = NowAmzDate()
+		let payloadHash = if body.Len() == 0 { EMPTY_SHA256_HEX } else { Sha256Hex(body) }
+
+		let reqHeaders: Map[String, String] = [:]
+		let extraKeys = extraHeaders.Keys()
+		var i: I64 = 0
+		for i < extraKeys.Len() {
+			let k = extraKeys[i]
+			reqHeaders.Set(k, extraHeaders.GetOr(k, ""))
+			i += 1
+		}
+		reqHeaders.Set("Host", target.hostHeader)
+
+		let signed = try SignRequest(SigV4Request{
+			method: upperMethod
+			path: target.rawPath
+			query: query
+			headers: reqHeaders
+			payloadHash: payloadHash
+			accessKey: self.config.accessKey
+			secretKey: self.config.secretKey
+			sessionToken: self.config.sessionToken
+			region: self.config.region
+			service: self.config.service
+			amzDate: amzDate
+		})
+
+		let canonQuery = CanonicalQueryString(query)
+		let reqTarget = if canonQuery != "" { target.encodedPath + "?" + canonQuery } else { target.encodedPath }
+		let fullUrl = if canonQuery != "" { target.baseUrl + "?" + canonQuery } else { target.baseUrl }
+
+		if target.scheme == "https" {
+			return SendHttpsCurl(upperMethod, fullUrl, signed.headers, body)
+		}
+
+		let ip = try net.ResolveHost(target.host)
+		var conn = try net.TcpStream.Connect(ip, target.port)
+		defer {
+			conn.Close()
+		}
+
+		let wire = StringBuilder.New()
+		wire.Append(upperMethod)
+		wire.AppendByte(b' ')
+		wire.Append(reqTarget)
+		wire.Append(" HTTP/1.1\r\n")
+
+		let hdrKeys = SortStrings(signed.headers.Keys())
+		var hasContentLength = false
+		i = 0
+		for i < hdrKeys.Len() {
+			let k = hdrKeys[i]
+			if AsciiToLower(k) == "content-length" {
+				hasContentLength = true
+			}
+			wire.Append(k)
+			wire.Append(": ")
+			wire.Append(signed.headers.GetOr(k, ""))
+			wire.Append("\r\n")
+			i += 1
+		}
+		if !hasContentLength && (body.Len() > 0 || upperMethod == "PUT" || upperMethod == "POST") {
+			wire.Append("Content-Length: ")
+			wire.AppendI64(body.Len())
+			wire.Append("\r\n")
+		}
+		wire.Append("Connection: close\r\n\r\n")
+		if body.Len() > 0 {
+			wire.Append(body)
+		}
+
+		try SendAllTcp(conn, wire.Build())
+		ReadHttpResponse(var conn, upperMethod == "HEAD", self.timeoutMs)
+	}
+
+	/// Downloads an object from `bucket`/`key` (`GET`).
+
+	pub fun GetObject(self, bucket: String, key: String) -> GetObjectOutput ! String {
+		let emptyQ: List[QueryParam] = []
+		let emptyH: Map[String, String] = [:]
+		let resp = try self.DoSignedRequest("GET", bucket, key, emptyQ, emptyH, "")
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3HttpError(resp))
+		}
+		let cl = ParseI64Strict(GetHeaderCI(resp.headers, "content-length")) ?? resp.body.Len()
+		.Ok(GetObjectOutput{
+			body: resp.body
+			contentType: GetHeaderCI(resp.headers, "content-type")
+			etag: GetHeaderCI(resp.headers, "etag")
+			contentLength: cl
+			lastModified: GetHeaderCI(resp.headers, "last-modified")
+			headers: resp.headers
+		})
+	}
+
+	/// Uploads `body` to `bucket`/`key` (`PUT`) with optional `contentType` (defaults to `application/octet-stream`).
+
+	pub fun PutObject(self, bucket: String, key: String, body: String, contentType: String) -> PutObjectOutput ! String {
+		let emptyQ: List[QueryParam] = []
+		let hdrs: Map[String, String] = [:]
+		let ct = if contentType == "" { "application/octet-stream" } else { contentType }
+		hdrs.Set("Content-Type", ct)
+		let resp = try self.DoSignedRequest("PUT", bucket, key, emptyQ, hdrs, body)
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3HttpError(resp))
+		}
+		.Ok(PutObjectOutput{ etag: GetHeaderCI(resp.headers, "etag"); headers: resp.headers })
+	}
+
+	/// Fetches object metadata without downloading the body (`HEAD`).
+
+	pub fun HeadObject(self, bucket: String, key: String) -> HeadObjectOutput ! String {
+		let emptyQ: List[QueryParam] = []
+		let emptyH: Map[String, String] = [:]
+		let resp = try self.DoSignedRequest("HEAD", bucket, key, emptyQ, emptyH, "")
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3HttpError(resp))
+		}
+		let cl = ParseI64Strict(GetHeaderCI(resp.headers, "content-length")) ?? 0
+		.Ok(HeadObjectOutput{
+			contentType: GetHeaderCI(resp.headers, "content-type")
+			etag: GetHeaderCI(resp.headers, "etag")
+			contentLength: cl
+			lastModified: GetHeaderCI(resp.headers, "last-modified")
+			headers: resp.headers
+		})
+	}
+
+	/// Deletes an object from `bucket`/`key` (`DELETE`).
+
+	pub fun DeleteObject(self, bucket: String, key: String) -> Unit ! String {
+		let emptyQ: List[QueryParam] = []
+		let emptyH: Map[String, String] = [:]
+		let resp = try self.DoSignedRequest("DELETE", bucket, key, emptyQ, emptyH, "")
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3HttpError(resp))
+		}
+		.Ok(.())
+	}
+
+	/// Lists objects in `bucket` using S3 `ListObjectsV2` (`list-type=2`).
+
+	pub fun ListObjectsV2(self, bucket: String, prefix: String, delimiter: String, maxKeys: I64, continuationToken: String) -> ListObjectsResult ! String {
+		let query: List[QueryParam] = [QueryParam.New("list-type", "2")]
+		if prefix != "" {
+			query.Push(QueryParam.New("prefix", prefix))
+		}
+		if delimiter != "" {
+			query.Push(QueryParam.New("delimiter", delimiter))
+		}
+		if maxKeys > 0 {
+			query.Push(QueryParam.New("max-keys", I64ToString(maxKeys)))
+		}
+		if continuationToken != "" {
+			query.Push(QueryParam.New("continuation-token", continuationToken))
+		}
+		let emptyH: Map[String, String] = [:]
+		let resp = try self.DoSignedRequest("GET", bucket, "", query, emptyH, "")
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3HttpError(resp))
+		}
+		ParseListObjectsV2Xml(resp.body)
+	}
+
+	/// Creates a new bucket (`PUT /<bucket>`).
+
+	pub fun CreateBucket(self, bucket: String) -> Unit ! String {
+		let emptyQ: List[QueryParam] = []
+		let emptyH: Map[String, String] = [:]
+		let resp = try self.DoSignedRequest("PUT", bucket, "", emptyQ, emptyH, "")
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3HttpError(resp))
+		}
+		.Ok(.())
+	}
+
+	/// Deletes an empty bucket (`DELETE /<bucket>`).
+
+	pub fun DeleteBucket(self, bucket: String) -> Unit ! String {
+		let emptyQ: List[QueryParam] = []
+		let emptyH: Map[String, String] = [:]
+		let resp = try self.DoSignedRequest("DELETE", bucket, "", emptyQ, emptyH, "")
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3HttpError(resp))
+		}
+		.Ok(.())
+	}
+}
