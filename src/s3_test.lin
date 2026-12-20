@@ -739,7 +739,9 @@ fun TestHttpsFakeCurlAndTempFileCleanup(t: ^testing.Test) {
 	let dir = t.TempDir()
 	let fakeCurl = dir + "/fake_curl.sh"
 	let capturedBody = dir + "/captured_body.bin"
-	let script = "#!/bin/sh\n" + "BODY_ARG=\"\"\n" + "PREV=\"\"\n" + "for arg in \"$@\"; do\n" + "  if [ \"$PREV\" = \"--data-binary\" ]; then\n" + "    BODY_ARG=\"$arg\"\n" + "  fi\n" + "  PREV=\"$arg\"\n" + "done\n" + "if [ -n \"$BODY_ARG\" ]; then\n" + "  SRC=\"$" + "{BODY_ARG#@}\"\n" + "  cp \"$SRC\" \"" + capturedBody + "\"\n" + "fi\n" + "printf 'HTTP/1.1 100 Continue\\r\\n\\r\\nHTTP/1.1 200 OK\\r\\nETag: \"https-etag\"\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n'\n" + "printf '\\x00\\x01\\xfe\\xffOK'\n"
+	let capturedPath = dir + "/captured_path.txt"
+	// Use POSIX printf escapes: Ubuntu /bin/sh (dash) does not support \xHH.
+	let script = "#!/bin/sh\n" + "BODY_ARG=\"\"\n" + "PREV=\"\"\n" + "for arg in \"$@\"; do\n" + "  if [ \"$PREV\" = \"--data-binary\" ]; then\n" + "    BODY_ARG=\"$arg\"\n" + "  fi\n" + "  PREV=\"$arg\"\n" + "done\n" + "if [ -n \"$BODY_ARG\" ]; then\n" + "  SRC=\"$" + "{BODY_ARG#@}\"\n" + "  printf '%s' \"$SRC\" > \"" + capturedPath + "\"\n" + "  cp \"$SRC\" \"" + capturedBody + "\"\n" + "fi\n" + "printf 'HTTP/1.1 100 Continue\\r\\n\\r\\nHTTP/1.1 200 OK\\r\\nETag: \"https-etag\"\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n'\n" + "printf '%b' '\\000\\001\\376\\377OK'\n"
 
 	if let .Err(e) = fs.WriteText(fakeCurl, script) {
 		t.Fail("failed to write fake curl: " + e.ToString())
@@ -762,6 +764,10 @@ fun TestHttpsFakeCurlAndTempFileCleanup(t: ^testing.Test) {
 		.Err(e) => t.Fail("HTTPS PutObjectBytes via fake curl failed: " + e)
 	}
 	t.Assert(fs.Exists(capturedBody), "fake curl did not receive staged body file")
+	match fs.ReadText(capturedPath) {
+		.Ok(stagedPath) => t.Assert(!fs.Exists(stagedPath), "staged request body temp file was not cleaned up: " + stagedPath)
+		.Err(e) => t.Fail("failed to read staged body path: " + e.ToString())
+	}
 
 	match client.GetObjectBytes("bkt", "obj.bin") {
 		.Ok(got) => {
