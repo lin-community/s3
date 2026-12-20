@@ -7,7 +7,7 @@
 import std.fs
 import std.http
 import std.net
-import std.os
+import std.process
 import std.time
 
 /// Returns the current UTC wall-clock timestamp formatted for AWS SigV4 (`YYYYMMDDTHHMMSSZ`).
@@ -162,69 +162,67 @@ fun ReadHttpResponse(var conn: net.TcpStream, isHead: Bool, timeoutMs: I64) -> h
 	.Ok(resp)
 }
 
-fun EscapeShellDoubleQuoted(s: String) -> String {
-	let sb = StringBuilder.New()
-	var i: I64 = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
-		if b == b'\\' || b == b'"' || b == b'$' || b == b'`' {
-			sb.AppendByte(b'\\')
+fun SendHttpsCurl(method: String, fullUrl: String, headers: Map[String, String], body: String, timeoutMs: I64) -> http.Response ! String {
+	var bodyPath = ""
+	if body.Len() > 0 {
+		_ = fs.EnsureDir(".lin/tmp")
+		bodyPath = ".lin/tmp/lin_s3_body_" + I64ToString(time.NowNanos()) + ".tmp"
+		if let .Err(e) = fs.WriteText(bodyPath, body) {
+			return .Err("s3: failed to stage HTTPS request body: " + e.ToString())
 		}
-		sb.AppendByte(b)
-		i += 1
 	}
-	sb.Build()
-}
+	defer {
+		if bodyPath != "" {
+			_ = fs.Remove(bodyPath)
+		}
+	}
 
-fun SendHttpsCurl(method: String, fullUrl: String, headers: Map[String, String], body: String) -> http.Response ! String {
-	_ = fs.EnsureDir(".lin/tmp")
-	let stamp = I64ToString(time.NowNanos())
-	let outPath = ".lin/tmp/lin_s3_resp_" + stamp + ".tmp"
-	let bodyPath = ".lin/tmp/lin_s3_body_" + stamp + ".tmp"
-
-	let cmd = StringBuilder.New()
-	cmd.Append("curl -sS -i")
+	var cmd = process.Command.New("curl")
+	cmd.Arg("-sS")
+	cmd.Arg("-i")
+	cmd.Arg("--http1.1")
 	if method == "HEAD" {
-		cmd.Append(" --head")
+		cmd.Arg("--head")
 	} else {
-		cmd.Append(" -X ")
-		cmd.Append(method)
+		cmd.Arg("-X")
+		cmd.Arg(method)
 	}
-	cmd.Append(" -o \"")
-	cmd.Append(outPath)
-	cmd.Append("\"")
+	if timeoutMs > 0 {
+		var secs = (timeoutMs + 999) / 1000
+		if secs < 1 {
+			secs = 1
+		}
+		cmd.Arg("--max-time")
+		cmd.Arg(I64ToString(secs))
+	}
 
 	let keys = SortStrings(headers.Keys())
 	var i: I64 = 0
 	for i < keys.Len() {
 		let k = keys[i]
 		let v = headers.GetOr(k, "")
-		cmd.Append(" -H \"")
-		cmd.Append(EscapeShellDoubleQuoted(k + ": " + v))
-		cmd.Append("\"")
+		cmd.Arg("-H")
+		cmd.Arg(k + ": " + v)
 		i += 1
 	}
+	if bodyPath != "" {
+		cmd.Arg("--data-binary")
+		cmd.Arg("@" + bodyPath)
+	}
+	cmd.Arg(fullUrl)
 
-	if body.Len() > 0 {
-		_ = fs.WriteText(bodyPath, body)
-		cmd.Append(" --data-binary \"@")
-		cmd.Append(bodyPath)
-		cmd.Append("\"")
-	}
-	cmd.Append(" \"")
-	cmd.Append(EscapeShellDoubleQuoted(fullUrl))
-	cmd.Append("\"")
+	let out = match cmd.Output() {
 
-	let rc = os.RunCmd(cmd.Build())
-	if body.Len() > 0 {
-		_ = fs.Remove(bodyPath)
+		.Ok(o) => o
+		.Err(e) => return .Err("s3: failed to execute curl: " + e.ToString())
 	}
-	if rc != 0 {
-		_ = fs.Remove(outPath)
-		return .Err("s3: HTTPS request failed (curl exit " + I64ToString(rc) + ")")
+
+	if !out.Success() {
+		let detail = TrimSpaces(out.stderr)
+		let msg = if detail != "" { "s3: HTTPS request failed (curl exit " + I64ToString(out.status) + "): " + detail } else { "s3: HTTPS request failed (curl exit " + I64ToString(out.status) + ")" }
+		return .Err(msg)
 	}
-	let raw = fs.ReadText(outPath).Ok() ?? ""
-	_ = fs.Remove(outPath)
+	let raw = out.stdout
 	if raw.Len() == 0 { return .Err("s3: empty HTTPS response") }
 	// Skip intermediate 100 Continue or redirect header blocks if present.
 	var start: I64 = 0
@@ -310,7 +308,7 @@ def S3Client {
 		let fullUrl = if canonQuery != "" { target.baseUrl + "?" + canonQuery } else { target.baseUrl }
 
 		if target.scheme == "https" {
-			return SendHttpsCurl(upperMethod, fullUrl, signed.headers, body)
+			return SendHttpsCurl(upperMethod, fullUrl, signed.headers, body, self.timeoutMs)
 		}
 
 		let ip = try net.ResolveHost(target.host)
