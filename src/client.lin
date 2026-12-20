@@ -202,25 +202,13 @@ fun DecodeChunkedBody(raw: String) -> String ! String {
 	.Ok(BytesToString(bytes))
 }
 
-fun SendAllTcp(conn: net.TcpStream, data: String) -> Unit ! String {
-	let total = data.Len()
-	if total == 0 { return .Ok(.()) }
-	var offset: I64 = 0
-	for offset < total {
-		let chunk = if offset == 0 { data } else { data.Slice(offset, total) }
-		let sent = try conn.Send(chunk)
-		if sent <= 0 { return .Err("s3: tcp connection closed during send") }
-		offset += sent
-	}
-	.Ok(.())
-}
-
 struct SendAttempt {
 	sent: I64
 	err: String
 }
 
-/// Attempts to write all of `data`, recording how many bytes reached the socket before any error.
+/// Writes all of `data` to `conn`, recording how many bytes reached the socket before any error.
+/// This is the single shared send-all loop used by both string and raw-byte paths.
 fun TrySendAllTcp(conn: net.TcpStream, data: String) -> SendAttempt {
 	let total = data.Len()
 	if total == 0 { return SendAttempt{ sent: 0; err: "" } }
@@ -242,7 +230,7 @@ fun TrySendAllTcp(conn: net.TcpStream, data: String) -> SendAttempt {
 	SendAttempt{ sent: offset; err: "" }
 }
 
-/// Attempts to write all raw bytes, recording how many bytes reached the socket before any error.
+/// Attempts to write all raw bytes in bounded chunks, recording how many bytes reached the socket before any error.
 fun TrySendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> SendAttempt {
 	let total = data.Len()
 	if total == 0 { return SendAttempt{ sent: 0; err: "" } }
@@ -260,24 +248,23 @@ fun TrySendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> SendAttempt {
 	SendAttempt{ sent: total; err: "" }
 }
 
+/// Writes all of `data` to `conn` or returns the underlying socket error.
+fun SendAllTcp(conn: net.TcpStream, data: String) -> Unit ! String {
+	let attempt = TrySendAllTcp(conn, data)
+	if attempt.err != "" { return .Err(attempt.err) }
+	.Ok(.())
+}
+
 /// Returns true when a request may be transparently retried after bytes reached a reused socket.
 /// Restricted to read-only methods; PUT/POST/PATCH/DELETE are never replayed after transmission.
 fun SafeToRetryAfterReuse(method: String) -> Bool {
 	method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE"
 }
 
+/// Writes all raw bytes in bounded chunks or returns the underlying socket error.
 fun SendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> Unit ! String {
-	let total = data.Len()
-	if total == 0 { return .Ok(.()) }
-	// Send in bounded chunks to avoid large full-buffer copies on partial writes.
-	let maxChunk: I64 = 65536
-	var offset: I64 = 0
-	for offset < total {
-		let end = if offset + maxChunk < total { offset + maxChunk } else { total }
-		let piece = SliceBytesToString(data, offset, end)
-		try SendAllTcp(conn, piece)
-		offset = end
-	}
+	let attempt = TrySendAllTcpBytes(conn, data)
+	if attempt.err != "" { return .Err(attempt.err) }
 	.Ok(.())
 }
 
@@ -713,7 +700,7 @@ pub struct S3Client {
 	pub timeoutMs: I64
 	keepAlive: Bool = true
 	curlPath: String = "curl"
-	pool: List[PooledTcpConn] = []
+	pool: Mutex[List[PooledTcpConn]] = Mutex[List[PooledTcpConn]].New(List[PooledTcpConn].New())
 }
 
 def S3Client {
@@ -727,7 +714,7 @@ def S3Client {
 			timeoutMs: DEFAULT_TIMEOUT_MS
 			keepAlive: true
 			curlPath: DEFAULT_CURL_BIN
-			pool: emptyPool
+			pool: Mutex[List[PooledTcpConn]].New(emptyPool)
 		}
 	}
 
@@ -754,41 +741,60 @@ def S3Client {
 
 	/// Closes and clears all idle keep-alive TCP connections held by this client.
 	pub fun Close(self) {
-		for self.pool.Len() > 0 {
-			var entry = self.pool.Pop()
-			entry.conn.Close()
-		}
-	}
-
-	fun TakePooledConn(self, host: String, port: I64) -> ?PooledTcpConn {
-		var i: I64 = self.pool.Len() - 1
-		for i >= 0 {
-			let entry = self.pool[i]
-			if entry.host == host && entry.port == port {
-				let lastIdx = self.pool.Len() - 1
-				if i != lastIdx {
-					self.pool.Set(i, self.pool[lastIdx])
-				}
-				_ = self.pool.Pop()
-				return .Some(entry)
+		// Drain the pooled list under the lock, then close sockets outside it.
+		let toClose = box List[PooledTcpConn].New()
+		self.pool.With((p) => {
+			for (*p).Len() > 0 {
+				(*toClose).Push((*p).Pop())
 			}
-			i -= 1
+		})
+		var i: I64 = 0
+		for i < (*toClose).Len() {
+			var entry = (*toClose)[i]
+			entry.conn.Close()
+			i += 1
 		}
-		.None
 	}
 
+	/// Removes and returns a pooled connection for `host`/`port`. Only pool state is locked;
+	/// callers perform socket I/O after this returns so a slow peer can never block the pool.
+	fun TakePooledConn(self, host: String, port: I64) -> ?PooledTcpConn {
+		let found = box Option[PooledTcpConn].None
+		self.pool.With((p) => {
+			var i: I64 = (*p).Len() - 1
+			for i >= 0 {
+				let entry = (*p)[i]
+				if entry.host == host && entry.port == port {
+					let lastIdx = (*p).Len() - 1
+					if i != lastIdx {
+						(*p).Set(i, (*p)[lastIdx])
+					}
+					_ = (*p).Pop()
+					*found = .Some(entry)
+					return
+				}
+				i -= 1
+			}
+		})
+		*found
+	}
+
+	/// Stores an idle connection for keep-alive reuse. Rejects when keep-alive is disabled or
+	/// the pool is full; any rejected socket is closed after releasing the pool lock.
 	fun PutPooledConn(self, entry: PooledTcpConn) {
-		if !self.keepAlive {
+		let keepAlive = self.keepAlive
+		let shouldClose = box false
+		self.pool.With((p) => {
+			if !keepAlive || (*p).Len() >= MAX_IDLE_CONNS {
+				*shouldClose = true
+				return
+			}
+			(*p).Push(entry)
+		})
+		if *shouldClose {
 			var c = entry.conn
 			c.Close()
-			return
 		}
-		if self.pool.Len() >= MAX_IDLE_CONNS {
-			var c = entry.conn
-			c.Close()
-			return
-		}
-		self.pool.Push(entry)
 	}
 
 	/// Generates an AWS SigV4 presigned `GET` URL valid for `expiresSeconds` (1..604800).

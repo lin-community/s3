@@ -940,17 +940,19 @@ fun TestTakePooledConnSwapRemoveReturnsMatchedEntry(t: ^testing.Test) {
 	var client = S3Client.New(cfg)
 	let leftA: List[U8] = []
 	let leftB: List[U8] = []
-	client.pool.Push(PooledTcpConn{
-		host: "a.local"
-		port: 1001
-		conn: clientA
-		leftover: leftA
-	})
-	client.pool.Push(PooledTcpConn{
-		host: "b.local"
-		port: 1002
-		conn: clientB
-		leftover: leftB
+	client.pool.With((p) => {
+		(*p).Push(PooledTcpConn{
+			host: "a.local"
+			port: 1001
+			conn: clientA
+			leftover: leftA
+		})
+		(*p).Push(PooledTcpConn{
+			host: "b.local"
+			port: 1002
+			conn: clientB
+			leftover: leftB
+		})
 	})
 
 	// Taking the non-last entry must return that exact entry and leave the other in the pool.
@@ -958,9 +960,19 @@ fun TestTakePooledConnSwapRemoveReturnsMatchedEntry(t: ^testing.Test) {
 		.Some(entry) => {
 			t.Equal(entry.host, "a.local")
 			t.Equal(entry.port, 1001)
-			t.Equal(client.pool.Len(), 1)
-			t.Equal(client.pool[0].host, "b.local")
-			t.Equal(client.pool[0].port, 1002)
+			let remainingLen = box (0 as I64)
+			let remainingHost = box ""
+			let remainingPort = box (0 as I64)
+			client.pool.With((p) => {
+				*remainingLen = (*p).Len()
+				if (*p).Len() > 0 {
+					*remainingHost = (*p)[0].host
+					*remainingPort = (*p)[0].port
+				}
+			})
+			t.Equal(*remainingLen, 1)
+			t.Equal(*remainingHost, "b.local")
+			t.Equal(*remainingPort, 1002)
 			var matchedConn = entry.conn
 			matchedConn.Close()
 		}
@@ -1231,6 +1243,272 @@ fun TestReusedConnReadFailureRetriesSafeGet(t: ^testing.Test) {
 	let accepted = srvTask.Join()
 	listener.Close()
 	t.Equal(accepted, 2 as I64)
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestSendAllTcpStringAndBytesHelpers(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("send-all listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+
+	// Payload larger than the 64 KiB raw-byte send chunk exercises multi-chunk writes.
+	let big: List[U8] = []
+	var bi: I64 = 0
+	for bi < 70000 {
+		big.Push((bi * 7 + 3 & 255) as U8)
+		bi += 1
+	}
+	let smallBytes: List[U8] = [0 as U8, 65 as U8, 255 as U8]
+	let expected: List[U8] = []
+	AppendStringBytes(expected, "hello ")
+	var ei: I64 = 0
+	for ei < smallBytes.Len() {
+		expected.Push(smallBytes[ei])
+		ei += 1
+	}
+	AppendStringBytes(expected, "try-string")
+	ei = 0
+	for ei < big.Len() {
+		expected.Push(big[ei])
+		ei += 1
+	}
+	let expectedLen = expected.Len()
+	let expectedSha = Sha256HexBytes(expected)
+
+	let srvTask = spawn {
+		var conn = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => {
+				return 0
+			}
+		}
+		conn.SetReadTimeoutMs(3000)
+		let received: List[U8] = []
+		for received.Len() < expectedLen {
+			match conn.Recv(16384) {
+				.Ok(ch) => {
+					if ch.Len() == 0 { break }
+					AppendStringBytes(received, ch)
+				}
+				.Err(_) => break
+			}
+		}
+		conn.Close()
+		if received.Len() == expectedLen && Sha256HexBytes(received) == expectedSha {
+			1
+		} else {
+			0
+		}
+	}
+
+	var conn = match net.TcpStream.Connect("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("send-all connect failed: " + e)
+			listener.Close()
+			return
+		}
+	}
+	match SendAllTcp(conn, "hello ") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SendAllTcp failed: " + e)
+	}
+	match SendAllTcpBytes(conn, smallBytes) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SendAllTcpBytes failed: " + e)
+	}
+	match SendAllTcp(conn, "") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SendAllTcp empty failed: " + e)
+	}
+	let emptyBytes: List[U8] = []
+	match SendAllTcpBytes(conn, emptyBytes) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SendAllTcpBytes empty failed: " + e)
+	}
+	let strAttempt = TrySendAllTcp(conn, "try-string")
+	t.Equal(strAttempt.err, "")
+	t.Equal(strAttempt.sent, 10)
+	let bytesAttempt = TrySendAllTcpBytes(conn, big)
+	t.Equal(bytesAttempt.err, "")
+	t.Equal(bytesAttempt.sent, big.Len())
+
+	let receivedOk = srvTask.Join()
+	conn.Close()
+	listener.Close()
+	t.Equal(receivedOk, 1 as I64)
+
+	// Closed-socket paths still report errors consistently across the string/byte helpers.
+	let closedEmpty = TrySendAllTcp(conn, "")
+	t.Equal(closedEmpty.sent, 0)
+	t.Equal(closedEmpty.err, "")
+	let closedStr = TrySendAllTcp(conn, "closed")
+	t.Assert(closedStr.err != "", "expected error from TrySendAllTcp on closed socket")
+	match SendAllTcp(conn, "closed") {
+		.Ok(_) => t.Fail("expected SendAllTcp on closed socket to fail")
+		.Err(_) => {}
+	}
+	let oneByte: List[U8] = [1 as U8]
+	let closedBytes = TrySendAllTcpBytes(conn, oneByte)
+	t.Assert(closedBytes.err != "", "expected error from TrySendAllTcpBytes on closed socket")
+	match SendAllTcpBytes(conn, oneByte) {
+		.Ok(_) => t.Fail("expected SendAllTcpBytes on closed socket to fail")
+		.Err(_) => {}
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+fun StressMockHandleConn(conn: net.TcpStream, handled: Mutex[I64]) -> I64 {
+	var c = conn
+	defer {
+		c.Close()
+	}
+	c.SetReadTimeoutMs(5000)
+	for true {
+		let req = match MockReadHttpRequest(c) {
+			.Ok(r) => r
+			.Err(_) => return 0
+		}
+		let parsed = match http.ParseRequest(req.0 + "\r\n\r\n") {
+			.Ok(r) => r
+			.Err(_) => return 0
+		}
+		handled.With((n) => {
+			*n += 1
+		})
+		let body = "ok:" + parsed.method + ":" + parsed.path
+		let resp = "HTTP/1.1 200 OK\r\nContent-Length: " + I64ToString(body.Len()) + "\r\nConnection: keep-alive\r\n\r\n" + body
+		match SendAllTcp(c, resp) {
+			.Ok(_) => {}
+			.Err(_) => return 0
+		}
+	}
+	0
+}
+
+@When(BuildTarget.HAS_NET)
+fun StressMockServe(listener: net.TcpListener, stop: Mutex[Bool], handled: Mutex[I64]) -> I64 {
+	var l = listener
+	let workers: List[Task[I64]] = []
+	var accepted: I64 = 0
+	for true {
+		let stopping = box false
+		stop.With((s) => {
+			*stopping = *s
+		})
+		if *stopping { break }
+		match l.Accept() {
+			.Ok(stream) => {
+				let stopNow = box false
+				stop.With((s) => {
+					*stopNow = *s
+				})
+				if *stopNow {
+					var s = stream
+					s.Close()
+					break
+				}
+				accepted += 1
+				workers.Push(spawn StressMockHandleConn(stream, handled))
+			}
+			.Err(_) => break
+		}
+	}
+	var wi: I64 = 0
+	for wi < workers.Len() {
+		_ = workers[wi].Join()
+		wi += 1
+	}
+	accepted
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestConcurrentKeepAlivePoolReuseStress(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("stress listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let stop = Mutex[Bool].New(false)
+	let handled = Mutex[I64].New(0)
+	let srvTask = spawn StressMockServe(listener, stop, handled)
+
+	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AKIA_STRESS", "SECRET_STRESS")
+	let client = S3Client.New(cfg).WithTimeoutMs(3000).WithKeepAlive(true)
+	let workerCount: I64 = 8
+	let requestsPerWorker: I64 = 20
+	let totalRequests = workerCount * requestsPerWorker
+	let firstError = Mutex[String].New("")
+
+	let tasks: List[Task[I64]] = []
+	var wi: I64 = 0
+	for wi < workerCount {
+		let workerId = wi
+		tasks.Push(spawn {
+			var ok: I64 = 0
+			var ri: I64 = 0
+			for ri < requestsPerWorker {
+				let key = "worker-" + I64ToString(workerId) + "/obj-" + I64ToString(ri) + ".txt"
+				let expected = "ok:GET:/bkt/" + key
+				match client.GetObject("bkt", key) {
+					.Ok(obj) => {
+						if obj.body == expected {
+							ok += 1
+						} else {
+							firstError.With((msg) => {
+								if *msg == "" {
+									*msg = "body mismatch for " + key + ": got " + obj.body
+								}
+							})
+						}
+					}
+					.Err(e) => {
+						firstError.With((msg) => {
+							if *msg == "" {
+								*msg = "request failed for " + key + ": " + e
+							}
+						})
+					}
+				}
+				ri += 1
+			}
+			ok
+		})
+		wi += 1
+	}
+
+	var totalOk: I64 = 0
+	var ji: I64 = 0
+	for ji < tasks.Len() {
+		totalOk += tasks[ji].Join()
+		ji += 1
+	}
+	t.Equal(firstError.Get(), "")
+	t.Equal(totalOk, totalRequests)
+
+	client.Close()
+	stop.With((s) => {
+		*s = true
+	})
+	// Wake the server's blocked Accept so it can exit without racing listener.Close().
+	if let .Ok(wakeOpt) = net.TcpStream.Connect("127.0.0.1", port) {
+		var wake = wakeOpt
+		wake.Close()
+	}
+	let accepted = srvTask.Join()
+	listener.Close()
+	t.Assert(accepted >= 1, "expected at least one accepted connection, got " + I64ToString(accepted))
+	t.Equal(handled.Get(), totalRequests)
 }
 
 @Bench
