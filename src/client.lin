@@ -215,6 +215,57 @@ fun SendAllTcp(conn: net.TcpStream, data: String) -> Unit ! String {
 	.Ok(.())
 }
 
+struct SendAttempt {
+	sent: I64
+	err: String
+}
+
+/// Attempts to write all of `data`, recording how many bytes reached the socket before any error.
+fun TrySendAllTcp(conn: net.TcpStream, data: String) -> SendAttempt {
+	let total = data.Len()
+	if total == 0 { return SendAttempt{ sent: 0; err: "" } }
+	var offset: I64 = 0
+	for offset < total {
+		let chunk = if offset == 0 { data } else { data.Slice(offset, total) }
+		match conn.Send(chunk) {
+			.Ok(sent) => {
+				if sent <= 0 {
+					return SendAttempt{ sent: offset; err: "s3: tcp connection closed during send" }
+				}
+				offset += sent
+			}
+			.Err(e) => {
+				return SendAttempt{ sent: offset; err: e }
+			}
+		}
+	}
+	SendAttempt{ sent: offset; err: "" }
+}
+
+/// Attempts to write all raw bytes, recording how many bytes reached the socket before any error.
+fun TrySendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> SendAttempt {
+	let total = data.Len()
+	if total == 0 { return SendAttempt{ sent: 0; err: "" } }
+	let maxChunk: I64 = 65536
+	var offset: I64 = 0
+	for offset < total {
+		let end = if offset + maxChunk < total { offset + maxChunk } else { total }
+		let piece = SliceBytesToString(data, offset, end)
+		let attempt = TrySendAllTcp(conn, piece)
+		if attempt.err != "" {
+			return SendAttempt{ sent: offset + attempt.sent; err: attempt.err }
+		}
+		offset = end
+	}
+	SendAttempt{ sent: total; err: "" }
+}
+
+/// Returns true when a request may be transparently retried after bytes reached a reused socket.
+/// Restricted to read-only methods; PUT/POST/PATCH/DELETE are never replayed after transmission.
+fun SafeToRetryAfterReuse(method: String) -> Bool {
+	method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE"
+}
+
 fun SendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> Unit ! String {
 	let total = data.Len()
 	if total == 0 { return .Ok(.()) }
@@ -230,11 +281,90 @@ fun SendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> Unit ! String {
 	.Ok(.())
 }
 
+const I64_MAX_VALUE: I64 = 9223372036854775807
+
+/// Parses a strict non-negative decimal Content-Length value (digits only, overflow-checked).
+fun ParseContentLengthDigits(raw: String) -> ?I64 {
+	let t = TrimSpaces(raw)
+	if t.Len() == 0 { return .None }
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < t.Len() {
+		let c = t.ByteAt(i)
+		if c < b'0' || c > b'9' { return .None }
+		let d = (c - b'0') as I64
+		if acc > (I64_MAX_VALUE - d) / 10 { return .None }
+		acc = acc * 10 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+/// Validates all Content-Length header lines in a raw response head (including duplicates).
+/// Returns -1 when no Content-Length header is present, otherwise the validated value.
+fun ValidateResponseContentLength(headStr: String) -> I64 ! String {
+	let n = headStr.Len()
+	var pos: I64 = 0
+	for pos < n && headStr.ByteAt(pos) != b'\n' {
+		pos += 1
+	}
+	if pos < n {
+		pos += 1
+	}
+	var found = false
+	var cl: I64 = 0
+	for pos < n {
+		var lineEnd = pos
+		for lineEnd < n && headStr.ByteAt(lineEnd) != b'\n' {
+			lineEnd += 1
+		}
+		var trimEnd = lineEnd
+		if trimEnd > pos && headStr.ByteAt(trimEnd - 1) == b'\r' {
+			trimEnd -= 1
+		}
+		let line = headStr.Slice(pos, trimEnd)
+		pos = if lineEnd < n { lineEnd + 1 } else { n }
+		let colon = FindSubstringFrom(line, ":", 0)
+		if colon > 0 {
+			let name = AsciiToLower(TrimSpaces(line.Slice(0, colon)))
+			if name == "content-length" {
+				let rawValue = TrimSpaces(line.Slice(colon + 1, line.Len()))
+				var partStart: I64 = 0
+				for {
+					let comma = FindSubstringFrom(rawValue, ",", partStart)
+					let partEnd = if comma >= 0 { comma } else { rawValue.Len() }
+					let part = TrimSpaces(rawValue.Slice(partStart, partEnd))
+					if part.Len() > 0 && part.ByteAt(0) == b'-' {
+						return .Err("s3: negative Content-Length in response: \"" + rawValue + "\"")
+					}
+					let parsed = match ParseContentLengthDigits(part) {
+						.Some(v) => v
+						.None => return .Err("s3: invalid Content-Length in response: \"" + rawValue + "\"")
+					}
+					if found {
+						if parsed != cl {
+							return .Err("s3: conflicting duplicate Content-Length headers in response (" + I64ToString(cl) + " vs " + I64ToString(parsed) + ")")
+						}
+					} else {
+						found = true
+						cl = parsed
+					}
+					if comma < 0 { break }
+					partStart = comma + 1
+				}
+			}
+		}
+	}
+	if found { return .Ok(cl) }
+	.Ok(-1)
+}
+
 /// Parses an HTTP/1.1 status line and header block once (without touching any body bytes).
-fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String], Map[String, String]) ! String {
+fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String], Map[String, String], I64) ! String {
+	let contentLength = try ValidateResponseContentLength(headStr)
 	let parsed = try http.ParseResponse(headStr + "\r\n\r\n")
 	let lower = LowercaseHeaders(parsed.headers)
-	.Ok(.(parsed.status, parsed.statusText, parsed.headers, lower))
+	.Ok(.(parsed.status, parsed.statusText, parsed.headers, lower, contentLength))
 }
 
 /// Reads an HTTP/1.1 response from `conn` in O(n) time without re-scanning or re-parsing headers.
@@ -281,14 +411,9 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 				headerParsed = true
 				bodyStart = sep + 4
 				chunkCursor = bodyStart
-
-				let clStr = lowerHeaders.GetOr("content-length", "")
-				if clStr != "" {
-					if let .Some(cl) = ParseI64Strict(clStr) {
-						if cl < 0 { return .Err("s3: negative Content-Length in response") }
-						hasContentLen = true
-						contentLen = cl
-					}
+				if headInfo.4 >= 0 {
+					hasContentLen = true
+					contentLen = headInfo.4
 				}
 				let te = AsciiToLower(lowerHeaders.GetOr("transfer-encoding", ""))
 				if FindSubstringFrom(te, "chunked", 0) >= 0 {
@@ -644,7 +769,8 @@ def S3Client {
 				if i != lastIdx {
 					self.pool.Set(i, self.pool[lastIdx])
 				}
-				return .Some(self.pool.Pop())
+				_ = self.pool.Pop()
+				return .Some(entry)
 			}
 			i -= 1
 		}
@@ -761,29 +887,21 @@ def S3Client {
 		}
 		let headStr = headWire.Build()
 
-		// Attempt keep-alive reuse once; fall back to a fresh TCP connection if the pooled socket was closed by peer.
+		// Attempt keep-alive reuse once; fall back to a fresh TCP connection only when it is
+		// safe to replay the request (zero bytes sent, or read-only idempotent methods).
 		if self.keepAlive {
 			if let .Some(pooled) = self.TakePooledConn(target.host, target.port) {
 				var reusedConn = pooled.conn
 				reusedConn.SetWriteTimeoutMs(if self.timeoutMs > 0 { self.timeoutMs } else { DEFAULT_TIMEOUT_MS })
-				let sendOk = match SendAllTcp(reusedConn, headStr) {
-					.Ok(_) => if bodyLen == 0 {
-						true
-					} else {
-						match bodyStrOpt {
-							.Some(s) => match SendAllTcp(reusedConn, s) {
-								.Ok(_) => true
-								.Err(_) => false
-							}
-							.None => match SendAllTcpBytes(reusedConn, bodyBytes) {
-								.Ok(_) => true
-								.Err(_) => false
-							}
-						}
+				var attempt = TrySendAllTcp(reusedConn, headStr)
+				if attempt.err == "" && bodyLen > 0 {
+					let bodyAttempt = match bodyStrOpt {
+						.Some(s) => TrySendAllTcp(reusedConn, s)
+						.None => TrySendAllTcpBytes(reusedConn, bodyBytes)
 					}
-					.Err(_) => false
+					attempt = SendAttempt{ sent: attempt.sent + bodyAttempt.sent; err: bodyAttempt.err }
 				}
-				if sendOk {
+				if attempt.err == "" {
 					match ReadHttpResponseRaw(var reusedConn, pooled.leftover, upperMethod == "HEAD", self.timeoutMs) {
 						.Ok(pair) => {
 							if pair.0.keepAliveOk {
@@ -798,12 +916,18 @@ def S3Client {
 							}
 							return .Ok(pair.0)
 						}
-						.Err(_) => {
+						.Err(e) => {
 							reusedConn.Close()
+							// Request bytes already reached the server; never transparently replay
+							// non-safe methods (PUT/POST/PATCH/DELETE) on a fresh connection.
+							if !SafeToRetryAfterReuse(upperMethod) { return .Err(e) }
 						}
 					}
 				} else {
 					reusedConn.Close()
+					if attempt.sent > 0 && !SafeToRetryAfterReuse(upperMethod) {
+						return .Err(attempt.err)
+					}
 				}
 			}
 		}
