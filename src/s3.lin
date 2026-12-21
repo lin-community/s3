@@ -944,6 +944,7 @@ fun AppendUtf8CodePoint(sb: StringBuilder, cp: I64) {
 
 fun ParseHexI64(s: String) -> ?I64 {
 	if s.Len() == 0 { return .None }
+	let maxI64: I64 = 9223372036854775807
 	var acc: I64 = 0
 	var i: I64 = 0
 	for i < s.Len() {
@@ -957,6 +958,7 @@ fun ParseHexI64(s: String) -> ?I64 {
 			d = (c - b'A') as I64 + 10
 		}
 		if d < 0 { return .None }
+		if acc > (maxI64 - d) / 16 { return .None }
 		acc = acc * 16 + d
 		i += 1
 	}

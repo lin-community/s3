@@ -12,6 +12,9 @@ import tls
 const DEFAULT_TIMEOUT_MS: I64 = 15000
 const HTTP_RECV_CHUNK_SIZE: I64 = 16384
 const MAX_IDLE_CONNS: I64 = 4
+const MAX_RESPONSE_HEADER_BYTES: I64 = 65536
+const MAX_RESPONSE_BODY_BYTES: I64 = 67108864
+const MAX_CHUNK_SIZE_LINE_BYTES: I64 = 8192
 
 /// Default socket read/write timeout in milliseconds.
 
@@ -378,11 +381,15 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 	var chunkState: I64 = 0
 	var chunkRemain: I64 = 0
 	var chunkSkipCrlf = false
+	var trailerBytes: I64 = 0
 
 	for {
 		if !headerParsed {
 			let sep = FindCrlfCrlfBytes(buf, scanPos)
 			if sep >= 0 {
+				if sep + 4 > MAX_RESPONSE_HEADER_BYTES {
+					return .Err("s3: HTTP response headers exceed 64 KiB")
+				}
 				let headStr = SliceBytesToString(buf, 0, sep)
 				let headInfo = try ParseHttpHeadOnce(headStr)
 				status = headInfo.0
@@ -393,6 +400,9 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 				bodyStart = sep + 4
 				chunkCursor = bodyStart
 				if headInfo.4 >= 0 {
+					if headInfo.4 > MAX_RESPONSE_BODY_BYTES {
+						return .Err("s3: HTTP response body exceeds 64 MiB")
+					}
 					hasContentLen = true
 					contentLen = headInfo.4
 				}
@@ -402,6 +412,9 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 				}
 				noBody = isHead || status == 204 || status == 304 || status >= 100 && status < 200
 			} else {
+				if buf.Len() > MAX_RESPONSE_HEADER_BYTES {
+					return .Err("s3: HTTP response headers exceed 64 KiB")
+				}
 				// Back up 3 bytes so `\r\n\r\n` split across recv boundaries is always matched.
 				scanPos = if buf.Len() > 3 { buf.Len() - 3 } else { 0 }
 			}
@@ -428,7 +441,12 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 				for chunkState != 3 {
 					if chunkState == 0 {
 						let crlf = FindCrlfBytes(buf, chunkCursor)
-						if crlf < 0 { break }
+						if crlf < 0 {
+							if buf.Len() - chunkCursor > MAX_CHUNK_SIZE_LINE_BYTES {
+								return .Err("s3: chunked size line exceeds limit")
+							}
+							break
+						}
 						var sizeHex = SliceBytesToString(buf, chunkCursor, crlf)
 						let semi = FindSubstringFrom(sizeHex, ";", 0)
 						if semi >= 0 {
@@ -437,6 +455,9 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 						let sz = match ParseHexI64(TrimSpaces(sizeHex)) {
 							.Some(v) => v
 							.None => return .Err("s3: invalid chunk size in chunked response")
+						}
+						if sz > MAX_RESPONSE_BODY_BYTES - chunkOut.Len() {
+							return .Err("s3: HTTP response body exceeds 64 MiB")
 						}
 						chunkCursor = crlf + 2
 						if sz == 0 {
@@ -473,7 +494,16 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 					} else if chunkState == 2 {
 						// Consume optional trailer headers ending in an empty CRLF line.
 						let crlf = FindCrlfBytes(buf, chunkCursor)
-						if crlf < 0 { break }
+						if crlf < 0 {
+							if buf.Len() - chunkCursor > MAX_RESPONSE_HEADER_BYTES - trailerBytes {
+								return .Err("s3: HTTP response trailers exceed 64 KiB")
+							}
+							break
+						}
+						trailerBytes += crlf - chunkCursor + 2
+						if trailerBytes > MAX_RESPONSE_HEADER_BYTES {
+							return .Err("s3: HTTP response trailers exceed 64 KiB")
+						}
 						if crlf == chunkCursor {
 							chunkCursor = crlf + 2
 							chunkState = 3
@@ -511,6 +541,8 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 						keepAliveOk: canReuse
 					}, leftover))
 				}
+			} else if buf.Len() - bodyStart > MAX_RESPONSE_BODY_BYTES {
+				return .Err("s3: HTTP response body exceeds 64 MiB")
 			}
 		}
 
@@ -605,6 +637,22 @@ fun ValidateRequestHeaders(headers: Map[String, String]) -> Unit ! String {
 		i += 1
 	}
 	.Ok(.())
+}
+
+/// Validates an HTTP method as a non-empty RFC 9110 token, rejecting whitespace,
+/// CR/LF, control characters, and delimiter characters before signing or sending.
+fun ValidateHttpMethod(method: String) -> String ! String {
+	if method.Len() == 0 {
+		return .Err("s3: InvalidInput: invalid HTTP method: empty")
+	}
+	var i: I64 = 0
+	for i < method.Len() {
+		if !IsHeaderTokenChar(method.ByteAt(i)) {
+			return .Err("s3: InvalidInput: invalid HTTP method: whitespace, CRLF, control character, or illegal token character")
+		}
+		i += 1
+	}
+	.Ok(AsciiToUpper(method))
 }
 
 /// Sends an HTTPS request through the pure-Lin `tls` HTTP/1.1 client.
@@ -765,8 +813,8 @@ def S3Client {
 	}
 
 	fun DoSignedRequestRaw(self, method: String, bucket: String, key: String, query: List[QueryParam], extraHeaders: Map[String, String], bodyBytes: List[U8], bodyStrOpt: ?String) -> RawHttpResponse ! String {
+		let upperMethod = try ValidateHttpMethod(method)
 		let target = try ResolveRequestTarget(self.config, bucket, key)
-		let upperMethod = AsciiToUpper(TrimSpaces(method))
 		let amzDate = NowAmzDate()
 		let bodyLen = match bodyStrOpt {
 			.Some(s) => s.Len()

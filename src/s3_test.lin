@@ -1216,6 +1216,193 @@ fun TestRequestHeaderValidationRejectsCrlfAndNul(t: ^testing.Test) {
 
 @When(BuildTarget.HAS_NET)
 @Test
+fun TestHttpMethodValidationRejectsInvalidAndAcceptsCustom(t: ^testing.Test) {
+	let client = S3Client.New(S3Config.Minio("http://127.0.0.1:1", "ak", "sk")).WithTimeoutMs(200)
+	let emptyQ: List[QueryParam] = []
+	let emptyH: Map[String, String] = [:]
+	let emptyB: List[U8] = []
+
+	let badMethods: List[String] = []
+	badMethods.Push("")
+	badMethods.Push(" ")
+	badMethods.Push("GET ")
+	badMethods.Push(" GET")
+	badMethods.Push("G ET")
+	badMethods.Push("GET\t")
+	badMethods.Push("GET\r")
+	badMethods.Push("GET\n")
+	badMethods.Push("GET\r\nX-Injected: 1")
+	badMethods.Push("GET\0")
+	badMethods.Push("GE(T")
+	badMethods.Push("GET:bad")
+	badMethods.Push("GET" + BytesToString([1 as U8]))
+	badMethods.Push("GET" + BytesToString([127 as U8]))
+	var bi: I64 = 0
+	for bi < badMethods.Len() {
+		let bad = badMethods[bi]
+		match client.DoSignedRequest(bad, "bkt", "obj", emptyQ, emptyH, "") {
+			.Ok(_) => t.Fail("expected invalid HTTP method rejection at index " + I64ToString(bi))
+			.Err(e) => {
+				t.Assert(e.Contains("InvalidInput"), "expected InvalidInput method error, got: " + e)
+				t.Assert(e.Contains("method"), "expected method context, got: " + e)
+				t.Assert(!e.Contains("connect") && !e.Contains("recv"), "method validation must precede network I/O, got: " + e)
+			}
+		}
+		match client.DoSignedRequestRaw(bad, "bkt", "obj", emptyQ, emptyH, emptyB, .Some("")) {
+			.Ok(_) => t.Fail("expected raw invalid HTTP method rejection at index " + I64ToString(bi))
+			.Err(e) => {
+				t.Assert(e.Contains("InvalidInput"), "expected raw InvalidInput method error, got: " + e)
+				t.Assert(e.Contains("method"), "expected raw method context, got: " + e)
+				t.Assert(!e.Contains("connect") && !e.Contains("recv"), "raw method validation must precede network I/O, got: " + e)
+			}
+		}
+		bi += 1
+	}
+
+	let validMethods: List[String] = ["GET", "PUT", "POST", "HEAD", "DELETE", "PATCH", "OPTIONS", "PROPFIND", "get"]
+	let expectedMethods: List[String] = ["GET", "PUT", "POST", "HEAD", "DELETE", "PATCH", "OPTIONS", "PROPFIND", "GET"]
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("method listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		var i: I64 = 0
+		for i < expectedMethods.Len() {
+			match listener.Accept() {
+				.Ok(c) => {
+					var conn = c
+					conn.SetReadTimeoutMs(3000)
+					match MockReadHttpRequest(conn) {
+						.Ok(req) => {
+							if !req.0.StartsWith(expectedMethods[i] + " ") {
+								conn.Close()
+								return -2
+							}
+							_ = SendAllTcp(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+							conn.Close()
+						}
+						.Err(_) => {
+							conn.Close()
+							return -1
+						}
+					}
+				}
+				.Err(_) => return -3
+			}
+			i += 1
+		}
+		expectedMethods.Len()
+	}
+	let liveClient = S3Client.New(S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AK_METHOD", "SECRET_METHOD")).WithTimeoutMs(2000).WithKeepAlive(false)
+	var mi: I64 = 0
+	for mi < validMethods.Len() {
+		let m = validMethods[mi]
+		let body = if m == "PUT" || m == "POST" || m == "PATCH" { "payload" } else { "" }
+		match liveClient.DoSignedRequest(m, "bkt", "obj", emptyQ, emptyH, body) {
+			.Ok(resp) => t.Equal(resp.status, 200)
+			.Err(e) => t.Fail("valid method rejected (" + m + "): " + e)
+		}
+		mi += 1
+	}
+	liveClient.Close()
+	let accepted = srvTask.Join()
+	listener.Close()
+	t.Equal(accepted, expectedMethods.Len())
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestPlainHttpResponseBoundsRejectOversizedHeaderAndBody(t: ^testing.Test) {
+	let responses: List[String] = []
+
+	let termHdr = StringBuilder.New()
+	termHdr.Append("HTTP/1.1 200 OK\r\nX-Big: ")
+	var hi: I64 = 0
+	for hi < 70000 {
+		termHdr.Append("a")
+		hi += 1
+	}
+	termHdr.Append("\r\nConnection: close\r\n\r\nok")
+	responses.Push(termHdr.Build())
+
+	let untermHdr = StringBuilder.New()
+	untermHdr.Append("HTTP/1.1 200 OK\r\nX-Big: ")
+	hi = 0
+	for hi < 70000 {
+		untermHdr.Append("a")
+		hi += 1
+	}
+	responses.Push(untermHdr.Build())
+
+	responses.Push("HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\nConnection: close\r\n\r\n")
+	responses.Push("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4000001\r\n")
+	responses.Push("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+	let total = responses.Len()
+
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("bounds listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		var idx: I64 = 0
+		for idx < total {
+			match listener.Accept() {
+				.Ok(c) => {
+					var conn = c
+					conn.SetReadTimeoutMs(2000)
+					match MockReadHttpRequest(conn) {
+						.Ok(_) => {}
+						.Err(_) => {
+							conn.Close()
+							idx += 1
+							continue
+						}
+					}
+					_ = SendAllTcp(conn, responses[idx])
+					conn.Close()
+				}
+				.Err(_) => {}
+			}
+			idx += 1
+		}
+		total
+	}
+	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AK_BOUNDS", "SECRET_BOUNDS")
+	let client = S3Client.New(cfg).WithTimeoutMs(2000).WithKeepAlive(false)
+	var ri: I64 = 0
+	for ri < 4 {
+		match client.GetObjectBytes("bkt", "bounds-" + I64ToString(ri)) {
+			.Ok(_) => t.Fail("expected oversized HTTP response rejection at index " + I64ToString(ri))
+			.Err(e) => {
+				if ri < 2 {
+					t.Assert(e.Contains("64 KiB") && e.Contains("header"), "expected 64 KiB header error, got: " + e)
+				} else {
+					t.Assert(e.Contains("64 MiB") && e.Contains("body"), "expected 64 MiB body error, got: " + e)
+				}
+			}
+		}
+		ri += 1
+	}
+	match client.GetObjectBytes("bkt", "normal") {
+		.Ok(out) => t.Equal(BytesToString(out.body), "hello")
+		.Err(e) => t.Fail("expected normal HTTP response to succeed, got: " + e)
+	}
+	client.Close()
+	let accepted = srvTask.Join()
+	listener.Close()
+	t.Equal(accepted, total)
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
 fun TestS3ClientStructLiteralDefaults(t: ^testing.Test) {
 	let cfg = S3Config.Minio("http://127.0.0.1:9000", "AK_LIT", "SECRET_LIT")
 	// Old-style struct literal omitting fields added later must still compile with defaults.

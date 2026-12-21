@@ -4,7 +4,7 @@ Pure-Lin S3-compatible object storage client with built-in AWS Signature Version
 
 ## Features
 
-- **Zero third-party dependencies; pure Lin, depending only on the pure-Lin `lin-community/hmac` package**: AWS SigV4 signer (HMAC-SHA256/SHA-256/hex helpers via `lin-community/hmac`), RFC 3986 URI/query canonicalizer, UTC calendar formatter, and S3 XML parser.
+- **Pure Lin with zero external binaries; depends only on the pure-Lin `lin-community/hmac` and `lin-community/tls` packages**: AWS SigV4 signer (HMAC-SHA256/SHA-256/hex helpers via `lin-community/hmac`), RFC 3986 URI/query canonicalizer, UTC calendar formatter, S3 XML parser, and an HTTPS transport backed by `lin-community/tls`.
 - **Verified against AWS SigV4 Test Suite**: Exact match on official AWS S3 SigV4 `GET`, `PUT`, `GET Bucket (List Objects)`, `GET Bucket Lifecycle`, and `Presigned GET URL` vectors, including `UNSIGNED-PAYLOAD` and STS `X-Amz-Security-Token` support.
 - **Multi-Provider Endpoint Routing**: Supports both **path-style** and **virtual-hosted-style** addressing out of the box (`S3Config.Aws`, `S3Config.Minio`, `S3Config.R2`, `S3Config.AliyunOss`, or custom `S3Config.New`).
 - **Presigned URLs**: `PresignGet`, `PresignPut`, and deterministic `PresignGetAt` / `PresignPutAt` / `PresignUrlAt`.
@@ -59,11 +59,18 @@ pub fun Main() -> I64 {
 }
 ```
 
+## Transport, TLS, and Response Limits
+
+- **HTTPS over pure-Lin TLS**: `https://` requests (AWS S3, Cloudflare R2, Aliyun OSS, and other TLS endpoints) are sent through the pure-Lin `lin-community/tls` HTTP/1.1 client using TLS 1.3, with no external binary or subprocess. Plain `http://` endpoints use the built-in `std.net` client with optional keep-alive connection pooling.
+- **Certificate verification and custom CAs**: server certificates and hostnames are verified by default. Provide a PEM-encoded custom root CA bundle with `S3Config.WithRootCaPem(pem)` or `S3Client.WithRootCaPem(pem)`; invalid or untrusted certificates are rejected.
+- **Timeouts**: configure socket and TLS read/write timeouts per client with `S3Client.WithTimeoutMs(timeoutMs)` (default 15000 ms).
+- **Bounded responses**: both HTTP and HTTPS transports enforce a 64 KiB response header limit and a 64 MiB response body limit with bounded reads; oversized, malformed, or truncated responses return an explicit error.
+
 ## Known Limitations
 
-- **HTTPS transport requires the external `curl` binary**: HTTPS requests (and therefore AWS S3, Cloudflare R2, and other TLS endpoints) are executed via `curl`. Plain `http://` endpoints use the built-in `std.net` client. Missing `curl` returns a clear error; a custom binary can be supplied with `S3Client.WithCurlPath`.
-- **HTTPS credentials are kept off the process command line**: signed headers (including `Authorization`) and the staged request body path are passed to `curl` through a temporary `curl -K` configuration file created with mode `0600` on Unix and wiped/deleted after the request. Command-line arguments contain only non-sensitive method/URL/timeout flags and the temporary config path.
-- **Replacement path**: when `lin-community/tls` (or `std.http`) exposes a TLS-capable HTTP client, `SendHttpsCurlRaw` can be replaced without changing the public `S3Client` API.
+- **HTTP/1.1 only**: both transports speak HTTP/1.1; HTTP/2 and HTTP/3 are not supported.
+- **HTTPS connections are per-request**: keep-alive connection pooling applies only to plain `http://` endpoints; each `https://` request opens a fresh TLS connection.
+- **TLS 1.3 only**: HTTPS relies on the `lin-community/tls` implementation, which negotiates TLS 1.3 and ALPN `http/1.1`.
 
 ## License
 
