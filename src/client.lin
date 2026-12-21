@@ -4,26 +4,20 @@
 
 @file:When(BuildTarget.HAS_NET)
 
-import std.fs
 import std.http
 import std.net
-import std.os
-import std.process
-import std.rand
 import std.time
+import tls
 
 const DEFAULT_TIMEOUT_MS: I64 = 15000
 const HTTP_RECV_CHUNK_SIZE: I64 = 16384
 const MAX_IDLE_CONNS: I64 = 4
-const DEFAULT_CURL_BIN: String = "curl"
 
 /// Default socket read/write timeout in milliseconds.
 
 /// Socket receive chunk size in bytes (16 KiB).
 
 /// Maximum idle keep-alive connections cached per `S3Client`.
-
-/// Default curl executable used for HTTPS transport.
 
 /// Returns the current UTC wall-clock timestamp formatted for AWS SigV4 (`YYYYMMDDTHHMMSSZ`).
 pub fun NowAmzDate() -> String {
@@ -564,217 +558,83 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 	}, emptyLeft))
 }
 
-fun ResolveSystemTempDir() -> String {
-	if let .Some(d) = os.LookupEnv("TMPDIR") {
-		if d != "" { return d }
+fun IsHeaderTokenChar(b: U8) -> Bool {
+	if b >= b'a' && b <= b'z' { return true }
+	if b >= b'A' && b <= b'Z' { return true }
+	if b >= b'0' && b <= b'9' { return true }
+	if b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' || b == b'*' || b == b'+' || b == b'-' || b == b'.' {
+		return true
 	}
-	if let .Some(d) = os.LookupEnv("TEMP") {
-		if d != "" { return d }
-	}
-	if let .Some(d) = os.LookupEnv("TMP") {
-		if d != "" { return d }
-	}
-	if os.HostOS() != "windows" { return "/tmp" }
-	".lin/tmp"
+	b == b'^' || b == b'_' || b == 96 as U8 || b == b'|' || b == b'~'
 }
 
-fun TrimTrailingPathSeparators(dir: String) -> String {
-	var out = dir
-	for out.Len() > 1 && (out.ByteAt(out.Len() - 1) == b'/' || out.ByteAt(out.Len() - 1) == b'\\') {
-		out = out.Slice(0, out.Len() - 1)
+fun ValidateRequestHeaderName(name: String) -> Unit ! String {
+	if name.Len() == 0 {
+		return .Err("s3: InvalidInput: invalid request header name: empty")
 	}
-	out
-}
-
-fun MakeUniqueTempBodyPath() -> String {
-	let dir = TrimTrailingPathSeparators(ResolveSystemTempDir())
-	_ = fs.EnsureDir(dir)
-	let randSuffix = match rand.RandomBytes(16) {
-		.Ok(b) => BytesToHex(b)
-		.Err(_) => I64ToString(time.NowNanos())
-	}
-	dir + "/lin_s3_body_" + I64ToString(time.NowNanos()) + "_" + randSuffix + ".tmp"
-}
-
-fun EscapeCurlConfigValue(s: String) -> String {
-	let sb = StringBuilder.New()
-	var i = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
-		if b == b'\\' {
-			sb.Append("\\\\")
-		} else if b == b'"' {
-			sb.Append("\\\"")
-		} else if b == b'\n' {
-			sb.Append("\\n")
-		} else if b == b'\r' {
-			sb.Append("\\r")
-		} else if b == b'\t' {
-			sb.Append("\\t")
-		} else {
-			sb.AppendByte(b)
+	var i: I64 = 0
+	for i < name.Len() {
+		if !IsHeaderTokenChar(name.ByteAt(i)) {
+			return .Err("s3: InvalidInput: invalid request header name: CRLF/NUL or illegal token character")
 		}
 		i += 1
 	}
-	sb.Build()
+	.Ok(.())
 }
 
-/// Builds a `curl -K` config containing all request headers (including `Authorization`)
-/// and the staged request body path, keeping sensitive values out of the process argv.
-fun BuildHttpsCurlConfig(headers: Map[String, String], bodyPath: String) -> String {
-	let sb = StringBuilder.New()
-	let keys = SortStrings(headers.Keys())
+fun ValidateRequestHeaderValue(name: String, value: String) -> Unit ! String {
+	var i: I64 = 0
+	for i < value.Len() {
+		let b = value.ByteAt(i)
+		if b == b'\r' || b == b'\n' || b == 0 as U8 {
+			return .Err("s3: InvalidInput: invalid request header value for \"" + name + "\": CRLF/NUL injection rejected")
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates every request header name and value before signing or transmission.
+fun ValidateRequestHeaders(headers: Map[String, String]) -> Unit ! String {
+	let keys = headers.Keys()
 	var i: I64 = 0
 	for i < keys.Len() {
 		let k = keys[i]
-		let v = headers.GetOr(k, "")
-		sb.Append("header = \"")
-		sb.Append(EscapeCurlConfigValue(k + ": " + v))
-		sb.Append("\"\n")
+		try ValidateRequestHeaderName(k)
+		try ValidateRequestHeaderValue(k, headers.GetOr(k, ""))
 		i += 1
 	}
-	if bodyPath != "" {
-		sb.Append("data-binary = \"@")
-		sb.Append(EscapeCurlConfigValue(bodyPath))
-		sb.Append("\"\n")
-	}
-	sb.Build()
+	.Ok(.())
 }
 
-/// Creates a fresh temporary curl config owned by the current user with mode `0600` on Unix.
-/// `mktemp` creates the file atomically with restrictive permissions before any secret is written.
-@When(BuildTarget.IS_UNIX)
-fun CreateSecureCurlConfigFile(config: String) -> String ! String {
-	let dir = TrimTrailingPathSeparators(ResolveSystemTempDir())
-	let template = dir + "/lin-s3-curl-XXXXXX"
-	var cmd = process.Command.New("mktemp")
-	cmd.Arg(template)
-	let out = match cmd.Output() {
-		.Ok(o) => o
-		.Err(e) => return .Err("s3: failed to create secure curl config: " + e.ToString())
-	}
-	if !out.Success() {
-		let detail = TrimSpaces(out.stderr)
-		let msg = if detail != "" { "s3: mktemp exited with status " + I64ToString(out.status) + ": " + detail } else { "s3: mktemp exited with status " + I64ToString(out.status) }
-		return .Err(msg)
-	}
-	let path = TrimSpaces(out.stdout)
-	if path == "" { return .Err("s3: mktemp returned an empty path") }
-	match fs.WriteText(path, config) {
-		.Ok(_) => {}
-		.Err(e) => {
-			_ = fs.Remove(path)
-			return .Err("s3: failed to write curl config: " + e.ToString())
+/// Sends an HTTPS request through the pure-Lin `tls` HTTP/1.1 client.
+///
+/// Certificate and hostname verification stay enabled by default; a custom PEM
+/// root CA bundle can be supplied via `S3Config.WithRootCaPem`. Timeouts apply
+/// to TLS socket reads/writes, and response headers/body are bounded by `tls`.
+fun SendHttpsTlsRaw(config: S3Config, method: String, fullUrl: String, headers: Map[String, String], body: List[U8], timeoutMs: I64) -> RawHttpResponse ! String {
+	var tlsConfig = tls.TlsClientConfig.Default()
+	let effectiveTimeout = if timeoutMs > 0 { timeoutMs } else { DEFAULT_TIMEOUT_MS }
+	tlsConfig.readTimeoutMs = effectiveTimeout
+	tlsConfig.writeTimeoutMs = effectiveTimeout
+	let alpn: List[String] = ["http/1.1"]
+	tlsConfig.alpnProtocols = alpn
+	if config.rootCaPem != "" {
+		match tlsConfig.AddRootCaPem(config.rootCaPem) {
+			.Ok(_) => {}
+			.Err(e) => return .Err("s3: InvalidInput: invalid TLS root CA PEM: " + e)
 		}
 	}
-	.Ok(path)
-}
-
-/// Creates a temporary curl config file with a random name on platforms without `mktemp`.
-@When(!BuildTarget.IS_UNIX)
-fun CreateSecureCurlConfigFile(config: String) -> String ! String {
-	let dir = TrimTrailingPathSeparators(ResolveSystemTempDir())
-	_ = fs.EnsureDir(dir)
-	let suffix = match rand.RandomBytes(16) {
-		.Ok(b) => BytesToHex(b)
-		.Err(_) => I64ToString(time.NowNanos())
+	let resp = match tls.HttpsRequest(method, fullUrl, headers, body, tlsConfig) {
+		.Ok(r) => r
+		.Err(e) => return .Err("s3: HTTPS request failed: " + e)
 	}
-	let path = dir + "/lin_s3_curl_" + suffix + ".cfg"
-	match fs.WriteText(path, config) {
-		.Ok(_) => {}
-		.Err(e) => return .Err("s3: failed to write curl config: " + e.ToString())
-	}
-	.Ok(path)
-}
-
-/// Best-effort wipe (truncate to empty) then delete a temporary curl config file.
-fun WipeAndRemoveCurlConfig(path: String) {
-	_ = fs.WriteText(path, "")
-	_ = fs.Remove(path)
-}
-
-fun SendHttpsCurlRaw(curlBin: String, method: String, fullUrl: String, headers: Map[String, String], body: List[U8], timeoutMs: I64) -> RawHttpResponse ! String {
-	var bodyPath = ""
-	if body.Len() > 0 {
-		bodyPath = MakeUniqueTempBodyPath()
-		if let .Err(e) = fs.WriteBytes(bodyPath, body) {
-			return .Err("s3: failed to stage HTTPS request body: " + e.ToString())
-		}
-	}
-	defer {
-		if bodyPath != "" {
-			_ = fs.Remove(bodyPath)
-		}
-	}
-
-	let config = BuildHttpsCurlConfig(headers, bodyPath)
-	let cfgPath = match CreateSecureCurlConfigFile(config) {
-		.Ok(p) => p
-		.Err(e) => return .Err(e)
-	}
-	defer {
-		WipeAndRemoveCurlConfig(cfgPath)
-	}
-
-	let exe = if curlBin == "" { DEFAULT_CURL_BIN } else { curlBin }
-	var cmd = process.Command.New(exe)
-	cmd.Arg("-sS")
-	cmd.Arg("-i")
-	cmd.Arg("--http1.1")
-	if method == "HEAD" {
-		cmd.Arg("--head")
-	} else {
-		cmd.Arg("-X")
-		cmd.Arg(method)
-	}
-	if timeoutMs > 0 {
-		var secs = (timeoutMs + 999) / 1000
-		if secs < 1 {
-			secs = 1
-		}
-		cmd.Arg("--max-time")
-		cmd.Arg(I64ToString(secs))
-	}
-	cmd.Arg("-K")
-	cmd.Arg(cfgPath)
-	cmd.Arg(fullUrl)
-
-	let out = match cmd.Output() {
-		.Ok(o) => o
-		.Err(e) => return .Err("s3: failed to execute curl (" + exe + "): " + e.ToString())
-	}
-
-	if !out.Success() {
-		let detail = TrimSpaces(out.stderr)
-		let msg = if detail != "" { "s3: HTTPS request failed (curl exit " + I64ToString(out.status) + "): " + detail } else { "s3: HTTPS request failed (curl exit " + I64ToString(out.status) + ")" }
-		return .Err(msg)
-	}
-	let raw = out.stdout
-	if raw.Len() == 0 { return .Err("s3: empty HTTPS response") }
-	// Skip intermediate 100 Continue or proxy CONNECT header blocks if present.
-	var start: I64 = 0
-	for {
-		let nextSep = FindSubstringFrom(raw, "\r\n\r\n", start)
-		if nextSep < 0 { break }
-		let after = nextSep + 4
-		if after + 5 <= raw.Len() && raw.Slice(after, after + 5) == "HTTP/" {
-			start = after
-			continue
-		}
-		break
-	}
-	let finalSep = FindSubstringFrom(raw, "\r\n\r\n", start)
-	if finalSep < 0 {
-		return .Err("s3: malformed HTTPS response from curl (missing header separator)")
-	}
-	let headInfo = try ParseHttpHeadOnce(raw.Slice(start, finalSep))
-	let bodyBytes = StringToBytes(raw.Slice(finalSep + 4, raw.Len()))
 	.Ok(RawHttpResponse{
-		status: headInfo.0
-		statusText: headInfo.1
-		headers: headInfo.2
-		lowerHeaders: headInfo.3
-		body: bodyBytes
+		status: resp.statusCode
+		statusText: resp.statusText
+		headers: resp.headers
+		lowerHeaders: resp.headers
+		body: resp.body
 		keepAliveOk: false
 	})
 }
@@ -798,7 +658,6 @@ pub struct S3Client {
 	pub config: S3Config
 	pub timeoutMs: I64
 	keepAlive: Bool = true
-	curlPath: String = "curl"
 	pool: Mutex[List[PooledTcpConn]] = Mutex[List[PooledTcpConn]].New(List[PooledTcpConn].New())
 }
 
@@ -812,12 +671,11 @@ def S3Client {
 			config: config
 			timeoutMs: DEFAULT_TIMEOUT_MS
 			keepAlive: true
-			curlPath: DEFAULT_CURL_BIN
 			pool: Mutex[List[PooledTcpConn]].New(emptyPool)
 		}
 	}
 
-	/// Returns a copy of this client configured with `timeoutMs` milliseconds for socket/curl I/O.
+	/// Returns a copy of this client configured with `timeoutMs` milliseconds for socket/TLS I/O.
 	pub fun WithTimeoutMs(self, timeoutMs: I64) -> S3Client {
 		var copy = self
 		copy.timeoutMs = timeoutMs
@@ -831,10 +689,10 @@ def S3Client {
 		copy
 	}
 
-	/// Returns a copy of this client using a custom `curlPath` executable for HTTPS requests.
-	pub fun WithCurlPath(self, curlPath: String) -> S3Client {
+	/// Returns a copy of this client using a custom PEM-encoded TLS root CA bundle for HTTPS requests.
+	pub fun WithRootCaPem(self, pem: String) -> S3Client {
 		var copy = self
-		copy.curlPath = curlPath
+		copy.config = self.config.WithRootCaPem(pem)
 		copy
 	}
 
@@ -923,6 +781,7 @@ def S3Client {
 			}
 		}
 
+		try ValidateRequestHeaders(extraHeaders)
 		let reqHeaders: Map[String, String] = [:]
 		let extraKeys = extraHeaders.Keys()
 		var i: I64 = 0
@@ -932,6 +791,7 @@ def S3Client {
 			i += 1
 		}
 		reqHeaders.Set("Host", target.hostHeader)
+		try ValidateRequestHeaders(reqHeaders)
 
 		// Compute canonical query string once and reuse it for both signing and request target.
 		let canonQuery = CanonicalQueryString(query)
@@ -951,13 +811,14 @@ def S3Client {
 
 		let reqTarget = if canonQuery != "" { target.encodedPath + "?" + canonQuery } else { target.encodedPath }
 		let fullUrl = if canonQuery != "" { target.baseUrl + "?" + canonQuery } else { target.baseUrl }
+		try ValidateRequestHeaders(signed.headers)
 
 		if target.scheme == "https" {
-			let curlBody = match bodyStrOpt {
+			let tlsBody = match bodyStrOpt {
 				.Some(s) => StringToBytes(s)
 				.None => bodyBytes
 			}
-			return SendHttpsCurlRaw(self.curlPath, upperMethod, fullUrl, signed.headers, curlBody, self.timeoutMs)
+			return SendHttpsTlsRaw(self.config, upperMethod, fullUrl, signed.headers, tlsBody, self.timeoutMs)
 		}
 
 		let headWire = StringBuilder.New()

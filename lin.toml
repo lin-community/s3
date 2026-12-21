@@ -9,3 +9,4 @@ license = "Apache-2.0"
 
 [dependencies]
 "lin-community/hmac" = "0.1.2"
+"lin-community/tls" = ">=0.1.8"

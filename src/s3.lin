@@ -26,6 +26,8 @@ pub const MAX_PRESIGN_EXPIRES: I64 = 604800
 const HTTP_DEFAULT_PORT: I64 = 80
 const HTTPS_DEFAULT_PORT: I64 = 443
 const MAX_TCP_PORT: I64 = 65535
+const BUCKET_MIN_LEN: I64 = 3
+const BUCKET_MAX_LEN: I64 = 63
 
 // --- Pure-Lin Byte / String / Crypto Helpers ---
 
@@ -554,6 +556,76 @@ pub fun SignRequest(req: SigV4Request) -> SigV4Result ! String {
 
 // --- S3 Configuration & URL Routing ---
 
+fun IsBucketLowerAlnum(b: U8) -> Bool {
+	if b >= b'a' && b <= b'z' { return true }
+	if b >= b'0' && b <= b'9' { return true }
+	false
+}
+
+fun IsBucketNameChar(b: U8) -> Bool {
+	if IsBucketLowerAlnum(b) { return true }
+	b == b'-' || b == b'.'
+}
+
+fun IsBucketIpv4Form(bucket: String) -> Bool {
+	var dots: I64 = 0
+	var labelLen: I64 = 0
+	var labelVal: I64 = 0
+	var i: I64 = 0
+	for i < bucket.Len() {
+		let b = bucket.ByteAt(i)
+		if b == b'.' {
+			if labelLen == 0 || labelLen > 3 || labelVal > 255 { return false }
+			dots += 1
+			labelLen = 0
+			labelVal = 0
+		} else if b >= b'0' && b <= b'9' {
+			labelLen += 1
+			labelVal = labelVal * 10 + (b - b'0') as I64
+			if labelLen > 3 || labelVal > 255 { return false }
+		} else {
+			return false
+		}
+		i += 1
+	}
+	dots == 3 && labelLen > 0 && labelLen <= 3 && labelVal <= 255
+}
+
+/// Validates an S3 bucket name against S3 naming rules.
+///
+/// Allowed characters are lowercase ASCII letters, digits, hyphens, and dots;
+/// length must be 3..63, the name must start/end with a lowercase letter or digit,
+/// adjacent dots and IPv4-formatted names are rejected, and any other byte
+/// (including `/`, `\`, `?`, `#`, spaces, CR, LF, NUL) fails with an `InvalidInput` error.
+pub fun ValidateBucketName(bucket: String) -> Unit ! String {
+	let n = bucket.Len()
+	if n < BUCKET_MIN_LEN || n > BUCKET_MAX_LEN {
+		return .Err("s3: InvalidInput: invalid bucket name: length must be 3..63")
+	}
+	let first = bucket.ByteAt(0)
+	let last = bucket.ByteAt(n - 1)
+	if !IsBucketLowerAlnum(first) || !IsBucketLowerAlnum(last) {
+		return .Err("s3: InvalidInput: invalid bucket name: must start and end with a lowercase letter or digit")
+	}
+	var prevDot = false
+	var i: I64 = 0
+	for i < n {
+		let b = bucket.ByteAt(i)
+		if !IsBucketNameChar(b) {
+			return .Err("s3: InvalidInput: invalid bucket name: only lowercase letters, digits, hyphens, and dots are allowed")
+		}
+		if b == b'.' && prevDot {
+			return .Err("s3: InvalidInput: invalid bucket name: adjacent dots are not allowed")
+		}
+		prevDot = b == b'.'
+		i += 1
+	}
+	if IsBucketIpv4Form(bucket) {
+		return .Err("s3: InvalidInput: invalid bucket name: must not be formatted as an IPv4 address")
+	}
+	.Ok(.())
+}
+
 /// S3-compatible object storage endpoint & credential configuration.
 ///
 /// Works with AWS S3, MinIO, Cloudflare R2, Aliyun OSS, and other S3-compatible services.
@@ -565,6 +637,7 @@ pub struct S3Config {
 	pub sessionToken: String
 	pub pathStyle: Bool
 	pub service: String
+	pub rootCaPem: String = ""
 }
 
 def S3Config {
@@ -578,6 +651,7 @@ def S3Config {
 			sessionToken: ""
 			pathStyle: false
 			service: DEFAULT_SERVICE
+			rootCaPem: ""
 		}
 	}
 
@@ -615,6 +689,16 @@ def S3Config {
 		copy.pathStyle = pathStyle
 		copy
 	}
+
+	/// Returns a copy of this config with a custom PEM-encoded TLS root CA bundle.
+	///
+	/// When empty, the system trust store is used and server certificate/hostname
+	/// verification remains enabled.
+	pub fun WithRootCaPem(self, pem: String) -> S3Config {
+		var copy = self
+		copy.rootCaPem = pem
+		copy
+	}
 }
 
 /// Resolved HTTP target for an S3 bucket/object operation.
@@ -630,6 +714,7 @@ pub struct RequestTarget {
 
 /// Resolves an `S3Config`, `bucket`, and `key` into a concrete HTTP target (path-style or virtual-hosted-style).
 pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> RequestTarget ! String {
+	try ValidateBucketName(bucket)
 	let ep = TrimSpaces(cfg.endpoint)
 	var scheme = ""
 	var rest = ""
