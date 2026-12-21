@@ -59,6 +59,12 @@ pub fun Main() -> I64 {
 }
 ```
 
+## Known Limitations
+
+- **HTTPS transport requires the external `curl` binary**: HTTPS requests (and therefore AWS S3, Cloudflare R2, and other TLS endpoints) are executed via `curl`. Plain `http://` endpoints use the built-in `std.net` client. Missing `curl` returns a clear error; a custom binary can be supplied with `S3Client.WithCurlPath`.
+- **HTTPS credentials are kept off the process command line**: signed headers (including `Authorization`) and the staged request body path are passed to `curl` through a temporary `curl -K` configuration file created with mode `0600` on Unix and wiped/deleted after the request. Command-line arguments contain only non-sensitive method/URL/timeout flags and the temporary config path.
+- **Replacement path**: when `lin-community/tls` (or `std.http`) exposes a TLS-capable HTTP client, `SendHttpsCurlRaw` can be replaced without changing the public `S3Client` API.
+
 ## License
 
 Apache-2.0

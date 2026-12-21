@@ -797,14 +797,28 @@ fun TestS3BinaryObjectRoundtripAndKeepAliveReuse(t: ^testing.Test) {
 
 @When(BuildTarget.HAS_NET)
 @Test
-fun TestHttpsFakeCurlAndTempFileCleanup(t: ^testing.Test) {
+fun TestHttpsCurlUsesSecureConfigFileAndHidesHeadersFromArgv(t: ^testing.Test) {
+	// Config builder escapes quotes/newlines and carries all headers for `curl -K`.
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AK,Signature=sig")
+	hdrs.Set("X-Test", "line1\nline2 \"quoted\" \\ slash")
+	let directCfg = BuildHttpsCurlConfig(hdrs, "/tmp/body path.bin")
+	t.Assert(directCfg.Contains("header = \"Authorization: AWS4-HMAC-SHA256 Credential=AK,Signature=sig\""), "config missing Authorization header")
+	t.Assert(directCfg.Contains("X-Test: line1\\nline2 \\\"quoted\\\" \\\\ slash"), "config value escaping incorrect: " + directCfg)
+	t.Assert(directCfg.Contains("data-binary = \"@/tmp/body path.bin\""), "config missing staged body path")
+
 	if os.HostOS() == "windows" { return }
 	let dir = t.TempDir()
 	let fakeCurl = dir + "/fake_curl.sh"
 	let capturedBody = dir + "/captured_body.bin"
-	let capturedPath = dir + "/captured_path.txt"
+	let capturedArgs = dir + "/captured_args.txt"
+	let capturedCfg = dir + "/captured_config.txt"
+	let capturedCfgPath = dir + "/captured_cfg_path.txt"
+	let capturedMode = dir + "/captured_cfg_mode.txt"
+	let capturedBodyPath = dir + "/captured_body_path.txt"
+	let modeCmd = if os.HostOS() == "macos" { "stat -f %Lp" } else { "stat -c %a" }
 	// Use POSIX printf escapes: Ubuntu /bin/sh (dash) does not support \xHH.
-	let script = "#!/bin/sh\n" + "BODY_ARG=\"\"\n" + "PREV=\"\"\n" + "for arg in \"$@\"; do\n" + "  if [ \"$PREV\" = \"--data-binary\" ]; then\n" + "    BODY_ARG=\"$arg\"\n" + "  fi\n" + "  PREV=\"$arg\"\n" + "done\n" + "if [ -n \"$BODY_ARG\" ]; then\n" + "  SRC=\"$" + "{BODY_ARG#@}\"\n" + "  printf '%s' \"$SRC\" > \"" + capturedPath + "\"\n" + "  cp \"$SRC\" \"" + capturedBody + "\"\n" + "fi\n" + "printf 'HTTP/1.1 100 Continue\\r\\n\\r\\nHTTP/1.1 200 OK\\r\\nETag: \"https-etag\"\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n'\n" + "printf '%b' '\\000\\001\\376\\377OK'\n"
+	let script = "#!/bin/sh\n" + ": > \"" + capturedArgs + "\"\n" + "CFG=\"\"\n" + "PREV=\"\"\n" + "for arg in \"$@\"; do\n" + "  printf '%s\\n' \"$arg\" >> \"" + capturedArgs + "\"\n" + "  if [ \"$PREV\" = \"-K\" ]; then\n" + "    CFG=\"$arg\"\n" + "  fi\n" + "  PREV=\"$arg\"\n" + "done\n" + "printf '%s' \"$CFG\" > \"" + capturedCfgPath + "\"\n" + "if [ -n \"$CFG\" ]; then\n" + "  cp \"$CFG\" \"" + capturedCfg + "\"\n" + "  " + modeCmd + " \"$CFG\" > \"" + capturedMode + "\"\n" + "  BODY_PATH=$(sed -n 's/^data-binary = \"@\\(.*\\)\"$/\\1/p' \"$CFG\")\n" + "  if [ -n \"$BODY_PATH\" ]; then\n" + "    printf '%s' \"$BODY_PATH\" > \"" + capturedBodyPath + "\"\n" + "    cp \"$BODY_PATH\" \"" + capturedBody + "\"\n" + "  fi\n" + "fi\n" + "printf 'HTTP/1.1 100 Continue\\r\\n\\r\\nHTTP/1.1 200 OK\\r\\nETag: \"https-etag\"\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n'\n" + "printf '%b' '\\000\\001\\376\\377OK'\n"
 
 	if let .Err(e) = fs.WriteText(fakeCurl, script) {
 		t.Fail("failed to write fake curl: " + e.ToString())
@@ -826,10 +840,43 @@ fun TestHttpsFakeCurlAndTempFileCleanup(t: ^testing.Test) {
 		.Ok(out) => t.Equal(out.etag, "\"https-etag\"")
 		.Err(e) => t.Fail("HTTPS PutObjectBytes via fake curl failed: " + e)
 	}
-	t.Assert(fs.Exists(capturedBody), "fake curl did not receive staged body file")
-	match fs.ReadText(capturedPath) {
-		.Ok(stagedPath) => t.Assert(!fs.Exists(stagedPath), "staged request body temp file was not cleaned up: " + stagedPath)
+
+	// argv must never contain the Authorization/signature header or credentials; only -K points at the config.
+	match fs.ReadText(capturedArgs) {
+		.Ok(args) => {
+			t.Assert(!args.Contains("Authorization"), "curl argv must not contain Authorization header: " + args)
+			t.Assert(!args.Contains("AK_HTTPS"), "curl argv must not contain access key: " + args)
+			t.Assert(!args.Contains("SK_HTTPS"), "curl argv must not contain secret key: " + args)
+			t.Assert(!args.Contains("-H"), "curl argv must not pass headers via -H: " + args)
+			t.Assert(args.Contains("-K\n"), "curl argv should pass config path via -K: " + args)
+		}
+		.Err(e) => t.Fail("failed to read captured curl argv: " + e.ToString())
+	}
+	// Headers live in the 0600 config file; body path is also passed via config, not argv.
+	match fs.ReadText(capturedCfg) {
+		.Ok(cfgTxt) => {
+			t.Assert(cfgTxt.Contains("header = \"Authorization: AWS4-HMAC-SHA256 Credential=AK_HTTPS/"), "config missing signed Authorization header: " + cfgTxt)
+			t.Assert(cfgTxt.Contains("header = \"Host: mock.s3.local\""), "config missing Host header: " + cfgTxt)
+			t.Assert(!cfgTxt.Contains("SK_HTTPS"), "secret key must not appear in curl config")
+		}
+		.Err(e) => t.Fail("failed to read captured curl config: " + e.ToString())
+	}
+	match fs.ReadText(capturedMode) {
+		.Ok(mode) => t.Equal(TrimSpaces(mode), "600")
+		.Err(e) => t.Fail("failed to read captured config mode: " + e.ToString())
+	}
+	match fs.ReadText(capturedCfgPath) {
+		.Ok(cfgPath) => t.Assert(!fs.Exists(cfgPath), "temporary curl config was not cleaned up: " + cfgPath)
+		.Err(e) => t.Fail("failed to read captured config path: " + e.ToString())
+	}
+	match fs.ReadText(capturedBodyPath) {
+		.Ok(bodyPath) => t.Assert(!fs.Exists(bodyPath), "staged request body temp file was not cleaned up: " + bodyPath)
 		.Err(e) => t.Fail("failed to read staged body path: " + e.ToString())
+	}
+	t.Assert(fs.Exists(capturedBody), "fake curl did not receive staged body file")
+	match fs.Stat(capturedBody) {
+		.Ok(meta) => t.Equal(meta.size, sendBytes.Len())
+		.Err(e) => t.Fail("failed to stat captured body: " + e.ToString())
 	}
 
 	match client.GetObjectBytes("bkt", "obj.bin") {
@@ -844,6 +891,11 @@ fun TestHttpsFakeCurlAndTempFileCleanup(t: ^testing.Test) {
 			t.Equal(got.body[5], b'K')
 		}
 		.Err(e) => t.Fail("HTTPS GetObjectBytes via fake curl failed: " + e)
+	}
+	// GET has no body but still cleans up its 0600 curl config.
+	match fs.ReadText(capturedCfgPath) {
+		.Ok(cfgPath) => t.Assert(!fs.Exists(cfgPath), "temporary curl config was not cleaned up after GET: " + cfgPath)
+		.Err(e) => t.Fail("failed to read captured config path after GET: " + e.ToString())
 	}
 
 	// Missing curl binary should return a clear error

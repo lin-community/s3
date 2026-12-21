@@ -578,17 +578,119 @@ fun ResolveSystemTempDir() -> String {
 	".lin/tmp"
 }
 
-fun MakeUniqueTempBodyPath() -> String {
-	var dir = ResolveSystemTempDir()
-	for dir.Len() > 1 && (dir.ByteAt(dir.Len() - 1) == b'/' || dir.ByteAt(dir.Len() - 1) == b'\\') {
-		dir = dir.Slice(0, dir.Len() - 1)
+fun TrimTrailingPathSeparators(dir: String) -> String {
+	var out = dir
+	for out.Len() > 1 && (out.ByteAt(out.Len() - 1) == b'/' || out.ByteAt(out.Len() - 1) == b'\\') {
+		out = out.Slice(0, out.Len() - 1)
 	}
+	out
+}
+
+fun MakeUniqueTempBodyPath() -> String {
+	let dir = TrimTrailingPathSeparators(ResolveSystemTempDir())
 	_ = fs.EnsureDir(dir)
 	let randSuffix = match rand.RandomBytes(16) {
 		.Ok(b) => BytesToHex(b)
 		.Err(_) => I64ToString(time.NowNanos())
 	}
 	dir + "/lin_s3_body_" + I64ToString(time.NowNanos()) + "_" + randSuffix + ".tmp"
+}
+
+fun EscapeCurlConfigValue(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'\\' {
+			sb.Append("\\\\")
+		} else if b == b'"' {
+			sb.Append("\\\"")
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Builds a `curl -K` config containing all request headers (including `Authorization`)
+/// and the staged request body path, keeping sensitive values out of the process argv.
+fun BuildHttpsCurlConfig(headers: Map[String, String], bodyPath: String) -> String {
+	let sb = StringBuilder.New()
+	let keys = SortStrings(headers.Keys())
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		let v = headers.GetOr(k, "")
+		sb.Append("header = \"")
+		sb.Append(EscapeCurlConfigValue(k + ": " + v))
+		sb.Append("\"\n")
+		i += 1
+	}
+	if bodyPath != "" {
+		sb.Append("data-binary = \"@")
+		sb.Append(EscapeCurlConfigValue(bodyPath))
+		sb.Append("\"\n")
+	}
+	sb.Build()
+}
+
+/// Creates a fresh temporary curl config owned by the current user with mode `0600` on Unix.
+/// `mktemp` creates the file atomically with restrictive permissions before any secret is written.
+@When(BuildTarget.IS_UNIX)
+fun CreateSecureCurlConfigFile(config: String) -> String ! String {
+	let dir = TrimTrailingPathSeparators(ResolveSystemTempDir())
+	let template = dir + "/lin-s3-curl-XXXXXX"
+	var cmd = process.Command.New("mktemp")
+	cmd.Arg(template)
+	let out = match cmd.Output() {
+		.Ok(o) => o
+		.Err(e) => return .Err("s3: failed to create secure curl config: " + e.ToString())
+	}
+	if !out.Success() {
+		let detail = TrimSpaces(out.stderr)
+		let msg = if detail != "" { "s3: mktemp exited with status " + I64ToString(out.status) + ": " + detail } else { "s3: mktemp exited with status " + I64ToString(out.status) }
+		return .Err(msg)
+	}
+	let path = TrimSpaces(out.stdout)
+	if path == "" { return .Err("s3: mktemp returned an empty path") }
+	match fs.WriteText(path, config) {
+		.Ok(_) => {}
+		.Err(e) => {
+			_ = fs.Remove(path)
+			return .Err("s3: failed to write curl config: " + e.ToString())
+		}
+	}
+	.Ok(path)
+}
+
+/// Creates a temporary curl config file with a random name on platforms without `mktemp`.
+@When(!BuildTarget.IS_UNIX)
+fun CreateSecureCurlConfigFile(config: String) -> String ! String {
+	let dir = TrimTrailingPathSeparators(ResolveSystemTempDir())
+	_ = fs.EnsureDir(dir)
+	let suffix = match rand.RandomBytes(16) {
+		.Ok(b) => BytesToHex(b)
+		.Err(_) => I64ToString(time.NowNanos())
+	}
+	let path = dir + "/lin_s3_curl_" + suffix + ".cfg"
+	match fs.WriteText(path, config) {
+		.Ok(_) => {}
+		.Err(e) => return .Err("s3: failed to write curl config: " + e.ToString())
+	}
+	.Ok(path)
+}
+
+/// Best-effort wipe (truncate to empty) then delete a temporary curl config file.
+fun WipeAndRemoveCurlConfig(path: String) {
+	_ = fs.WriteText(path, "")
+	_ = fs.Remove(path)
 }
 
 fun SendHttpsCurlRaw(curlBin: String, method: String, fullUrl: String, headers: Map[String, String], body: List[U8], timeoutMs: I64) -> RawHttpResponse ! String {
@@ -603,6 +705,15 @@ fun SendHttpsCurlRaw(curlBin: String, method: String, fullUrl: String, headers: 
 		if bodyPath != "" {
 			_ = fs.Remove(bodyPath)
 		}
+	}
+
+	let config = BuildHttpsCurlConfig(headers, bodyPath)
+	let cfgPath = match CreateSecureCurlConfigFile(config) {
+		.Ok(p) => p
+		.Err(e) => return .Err(e)
+	}
+	defer {
+		WipeAndRemoveCurlConfig(cfgPath)
 	}
 
 	let exe = if curlBin == "" { DEFAULT_CURL_BIN } else { curlBin }
@@ -624,20 +735,8 @@ fun SendHttpsCurlRaw(curlBin: String, method: String, fullUrl: String, headers: 
 		cmd.Arg("--max-time")
 		cmd.Arg(I64ToString(secs))
 	}
-
-	let keys = SortStrings(headers.Keys())
-	var i: I64 = 0
-	for i < keys.Len() {
-		let k = keys[i]
-		let v = headers.GetOr(k, "")
-		cmd.Arg("-H")
-		cmd.Arg(k + ": " + v)
-		i += 1
-	}
-	if bodyPath != "" {
-		cmd.Arg("--data-binary")
-		cmd.Arg("@" + bodyPath)
-	}
+	cmd.Arg("-K")
+	cmd.Arg(cfgPath)
 	cmd.Arg(fullUrl)
 
 	let out = match cmd.Output() {
