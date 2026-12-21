@@ -4,7 +4,7 @@ Pure-Lin S3-compatible object storage client with built-in AWS Signature Version
 
 ## Features
 
-- **Zero dependencies & 100% `[pure]`**: Self-contained AWS SigV4 signer (using `std.hash` SHA-256 and pure-Lin HMAC-SHA256), RFC 3986 URI/query canonicalizer, UTC calendar formatter, and S3 XML parser.
+- **Zero third-party dependencies; pure Lin, depending only on the pure-Lin `lin-community/hmac` package**: AWS SigV4 signer (HMAC-SHA256/SHA-256/hex helpers via `lin-community/hmac`), RFC 3986 URI/query canonicalizer, UTC calendar formatter, and S3 XML parser.
 - **Verified against AWS SigV4 Test Suite**: Exact match on official AWS S3 SigV4 `GET`, `PUT`, `GET Bucket (List Objects)`, `GET Bucket Lifecycle`, and `Presigned GET URL` vectors, including `UNSIGNED-PAYLOAD` and STS `X-Amz-Security-Token` support.
 - **Multi-Provider Endpoint Routing**: Supports both **path-style** and **virtual-hosted-style** addressing out of the box (`S3Config.Aws`, `S3Config.Minio`, `S3Config.R2`, `S3Config.AliyunOss`, or custom `S3Config.New`).
 - **Presigned URLs**: `PresignGet`, `PresignPut`, and deterministic `PresignGetAt` / `PresignPutAt` / `PresignUrlAt`.

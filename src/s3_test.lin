@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import hmac
 import std.fs
 import std.http
 import std.net
@@ -10,6 +11,16 @@ import std.testing
 const AWS_TEST_ACCESS_KEY: String = "AKIAIOSFODNN7EXAMPLE"
 const AWS_TEST_SECRET_KEY: String = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 const AWS_TEST_DATE: String = "20130524T000000Z"
+
+fun TestHmacRepeatByte(value: U8, count: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < count {
+		out.Push(value)
+		i += 1
+	}
+	out
+}
 
 @Test
 fun TestAwsSigV4OfficialVectors(t: ^testing.Test) {
@@ -136,6 +147,58 @@ fun TestAwsSigV4OfficialVectors(t: ^testing.Test) {
 		}
 	}
 	t.Equal(presigned, "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404")
+}
+
+@Test
+fun TestHmacSha256HelperParity(t: ^testing.Test) {
+	// RFC 4231 Test Case 1: 20-byte 0x0b key, "Hi There"
+	let key1 = TestHmacRepeatByte(0x0b as U8, 20)
+	let mac1 = HmacSha256Bytes(key1, "Hi There")
+	t.Equal(mac1.Len(), 32)
+	t.Equal(BytesToHex(mac1), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+	t.Equal(HmacSha256Hex(key1, "Hi There"), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+	t.Equal(BytesToHex(mac1), hmac.BytesToHex(hmac.HmacSha256Bytes(key1, hmac.StringToBytes("Hi There"))))
+
+	// RFC 4231 Test Case 2: "Jefe" / "what do ya want for nothing?"
+	let key2 = StringToBytes("Jefe")
+	t.Equal(HmacSha256Hex(key2, "what do ya want for nothing?"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+
+	// RFC 4231 Test Case 6: 131-byte key (longer than SHA-256 block size)
+	let keyLong = TestHmacRepeatByte(0xaa as U8, 131)
+	let msgLong = "Test Using Larger Than Block-Size Key - Hash Key First"
+	t.Equal(HmacSha256Hex(keyLong, msgLong), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+	t.Equal(HmacSha256Hex(keyLong, msgLong), hmac.BytesToHex(hmac.HmacSha256Bytes(keyLong, hmac.StringToBytes(msgLong))))
+
+	// Empty, block-size (64), and over-block (65) raw keys must match lin-community/hmac
+	let emptyKey: List[U8] = []
+	let key64 = TestHmacRepeatByte(0x00 as U8, 64)
+	let key65 = TestHmacRepeatByte(0x5a as U8, 65)
+	t.Equal(HmacSha256Hex(emptyKey, ""), hmac.BytesToHex(hmac.HmacSha256Bytes(emptyKey, hmac.StringToBytes(""))))
+	t.Equal(HmacSha256Hex(key64, ""), hmac.BytesToHex(hmac.HmacSha256Bytes(key64, hmac.StringToBytes(""))))
+	t.Equal(HmacSha256Hex(key65, ""), hmac.BytesToHex(hmac.HmacSha256Bytes(key65, hmac.StringToBytes(""))))
+	t.Equal(HmacSha256Bytes(key65, "").Len(), 32)
+
+	// Hex / SHA-256 helper parity, including empty and binary bytes
+	let emptyBytes: List[U8] = []
+	let raw: List[U8] = [0x00 as U8, 0x01 as U8, 0x7f as U8, 0x80 as U8, 0xff as U8]
+	t.Equal(BytesToHex(emptyBytes), "")
+	t.Equal(BytesToHex(raw), "00017f80ff")
+	t.Equal(BytesToHex(raw), hmac.BytesToHex(raw))
+	t.Equal(Sha256Hex(""), EMPTY_SHA256_HEX)
+	t.Equal(Sha256HexBytes(emptyBytes), EMPTY_SHA256_HEX)
+	t.Equal(Sha256Hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+	t.Equal(Sha256Hex("abc"), hmac.Sha256Hex("abc"))
+	t.Equal(Sha256HexBytes(raw), hmac.BytesToHex(hmac.Sha256Bytes(raw)))
+
+	// DeriveSigningKey must preserve the AWS SigV4 key derivation chain
+	let signingKey = DeriveSigningKey(AWS_TEST_SECRET_KEY, "20130524", "us-east-1", "s3")
+	t.Equal(BytesToHex(signingKey), "dbb893acc010964918f1fd433add87c70e8b0db6be30c1fbeafefa5ec6ba8378")
+	t.Equal(HmacSha256Hex(signingKey, """
+		AWS4-HMAC-SHA256
+		20130524T000000Z
+		20130524/us-east-1/s3/aws4_request
+		7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972
+		"""), "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
 }
 
 @Test

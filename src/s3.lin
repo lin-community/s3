@@ -1,9 +1,10 @@
 //! Pure-Lin AWS Signature Version 4 (SigV4) signer, S3 presigned URL generator,
 //! endpoint URL router (path-style & virtual-hosted-style), and S3 XML parser.
 //!
-//! This core module only depends on `std.hash` and has zero OS or networking dependencies.
+//! This core module depends only on `std.sort` and the pure-Lin `lin-community/hmac` package,
+//! and has zero OS or networking dependencies.
 
-import std.hash
+import hmac
 import std.sort
 
 /// AWS Signature Version 4 algorithm identifier.
@@ -20,13 +21,6 @@ pub const EMPTY_SHA256_HEX: String = "e3b0c44298fc1c149afbf4c8996fb92427ae41e464
 
 /// Maximum presigned URL validity duration allowed by AWS SigV4 (7 days = 604800 seconds).
 pub const MAX_PRESIGN_EXPIRES: I64 = 604800
-
-/// RFC 2104 HMAC-SHA256 block size in bytes.
-const HMAC_SHA256_BLOCK_SIZE: I64 = 64
-
-/// RFC 2104 HMAC inner/outer pad bytes.
-const HMAC_IPAD_BYTE: U8 = 0x36
-const HMAC_OPAD_BYTE: U8 = 0x5c
 
 /// Standard HTTP/HTTPS default ports and valid TCP port upper bound (RFC 9110).
 const HTTP_DEFAULT_PORT: I64 = 80
@@ -57,71 +51,28 @@ fun BytesToString(bytes: List[U8]) -> String {
 
 /// Encodes raw bytes as a lowercase hexadecimal string.
 pub fun BytesToHex(bytes: List[U8]) -> String {
-	let hex = "0123456789abcdef"
-	let sb = StringBuilder.New()
-	var i: I64 = 0
-	for i < bytes.Len() {
-		let v = bytes[i] as I64
-		sb.AppendByte(hex.ByteAt(v >> 4 & 15))
-		sb.AppendByte(hex.ByteAt(v & 15))
-		i += 1
-	}
-	sb.Build()
+	hmac.BytesToHex(bytes)
 }
 
-/// Computes the lowercase hex SHA-256 digest of `data` via `std.hash`.
+/// Computes the lowercase hex SHA-256 digest of `data` via `lin-community/hmac`.
 pub fun Sha256Hex(data: String) -> String {
-	hash.Sha256Hex(data)
+	hmac.Sha256Hex(data)
 }
 
-/// Computes the lowercase hex SHA-256 digest of raw bytes `data` via `std.hash`.
+/// Computes the lowercase hex SHA-256 digest of raw bytes `data` via `lin-community/hmac`.
 pub fun Sha256HexBytes(data: List[U8]) -> String {
 	if data.Len() == 0 { return EMPTY_SHA256_HEX }
-	hash.Sha256Hex(BytesToString(data))
+	hmac.BytesToHex(hmac.Sha256Bytes(data))
 }
 
 /// Computes RFC 2104 HMAC-SHA256 of `msg` using raw `key` bytes (returns 32 bytes).
 pub fun HmacSha256Bytes(key: List[U8], msg: String) -> List[U8] {
-	var kPrime: List[U8] = []
-	if key.Len() > HMAC_SHA256_BLOCK_SIZE {
-		kPrime = hash.Sha256Bytes(BytesToString(key))
-	} else {
-		var ki: I64 = 0
-		for ki < key.Len() {
-			kPrime.Push(key[ki])
-			ki += 1
-		}
-	}
-	for kPrime.Len() < HMAC_SHA256_BLOCK_SIZE {
-		kPrime.Push(0 as U8)
-	}
-
-	let inner = StringBuilder.New()
-	var i: I64 = 0
-	for i < HMAC_SHA256_BLOCK_SIZE {
-		inner.AppendByte(kPrime[i] ^ HMAC_IPAD_BYTE)
-		i += 1
-	}
-	inner.Append(msg)
-	let innerHash = hash.Sha256Bytes(inner.Build())
-
-	let outer = StringBuilder.New()
-	i = 0
-	for i < HMAC_SHA256_BLOCK_SIZE {
-		outer.AppendByte(kPrime[i] ^ HMAC_OPAD_BYTE)
-		i += 1
-	}
-	var hi: I64 = 0
-	for hi < innerHash.Len() {
-		outer.AppendByte(innerHash[hi])
-		hi += 1
-	}
-	hash.Sha256Bytes(outer.Build())
+	hmac.HmacSha256Bytes(key, hmac.StringToBytes(msg))
 }
 
 /// Computes RFC 2104 HMAC-SHA256 of `msg` using raw `key` bytes as a 64-char lowercase hex string.
 pub fun HmacSha256Hex(key: List[U8], msg: String) -> String {
-	BytesToHex(HmacSha256Bytes(key, msg))
+	hmac.BytesToHex(HmacSha256Bytes(key, msg))
 }
 
 fun AsciiToLower(s: String) -> String {
