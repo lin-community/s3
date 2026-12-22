@@ -15,7 +15,7 @@ Pure-Lin S3-compatible object storage client with built-in AWS Signature Version
 
 ```toml
 [dependencies]
-"lin-community/s3" = "0.1.6"
+"lin-community/s3" = "0.1.7"
 ```
 
 ```bash
