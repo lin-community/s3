@@ -4,6 +4,7 @@ import hmac
 import std.http
 import std.net
 import std.testing
+import std.time
 import tls
 
 const AWS_TEST_ACCESS_KEY: String = "AKIAIOSFODNN7EXAMPLE"
@@ -505,19 +506,19 @@ fun MockS3HandleRequest(req: http.Request) -> http.Response {
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestS3ClientLoopbackMockServer(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
-		.Ok(l) => l
+	var server = match http.Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16), http.ServerOptions{ maxKeepAliveRequests: 1 }) {
+		.Ok(s) => s
 		.Err(e) => {
-			t.Fail("mock S3 listener failed: " + e)
+			t.Fail("mock S3 server failed: " + e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = server.LocalAddr().port as I64
 
 	let srvTask = spawn {
 		var i: I64 = 0
 		for i < 8 {
-			_ = http.ServeOne(listener, MockS3HandleRequest)
+			_ = server.ServeOne(MockS3HandleRequest)
 			i += 1
 		}
 		0
@@ -616,7 +617,7 @@ fun TestS3ClientLoopbackMockServer(t: ^testing.Test) {
 
 	client.Close()
 	_ = srvTask.Join()
-	listener.Close()
+	server.Close()
 }
 
 @When(BuildTarget.HAS_NET)
@@ -644,15 +645,15 @@ fun TestS3BinaryObjectRoundtripAndKeepAliveReuse(t: ^testing.Test) {
 	let expectedLen = binPayload.Len()
 	let expectedSha = Sha256HexBytes(binPayload)
 
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("mock keep-alive listener failed: " + e)
+			t.Fail("mock keep-alive listener failed: " + e.message)
 			return
 		}
 	}
 
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	// Mock keep-alive server: handles 3 requests on ONE single accepted TCP connection!
 	// Request 1: PUT /bin/blob.dat (stores binary bytes)
@@ -670,7 +671,7 @@ fun TestS3BinaryObjectRoundtripAndKeepAliveReuse(t: ^testing.Test) {
 				return -1
 			}
 		}
-		conn.SetReadTimeoutMs(5000)
+		conn.SetReadTimeout(time.Duration.FromMillis(5000))
 
 		var reqBuf: List[U8] = []
 		var reqNum: I64 = 0
@@ -680,28 +681,26 @@ fun TestS3BinaryObjectRoundtripAndKeepAliveReuse(t: ^testing.Test) {
 			for {
 				sep = FindCrlfCrlfBytes(reqBuf, 0)
 				if sep >= 0 { break }
-				match conn.Recv(16384) {
-					.Ok(ch) => {
-						if ch.Len() == 0 { break }
-						AppendStringBytes(reqBuf, ch)
+				match conn.Read(reqBuf, 16384) {
+					.Ok(n) => {
+						if n == 0 { break }
 					}
 					.Err(_) => break
 				}
 			}
 			if sep < 0 { break }
 			let headStr = SliceBytesToString(reqBuf, 0, sep)
-			let parsedReq = match http.ParseRequest(headStr + "\r\n\r\n") {
+			let parsedReq = match MockParseHttpRequestHead(headStr) {
 				.Ok(r) => r
 				.Err(_) => break
 			}
-			let lowerH = LowercaseHeaders(parsedReq.headers)
+			let lowerH = LowercaseHeaders(parsedReq.2)
 			let cl = ParseI64Strict(lowerH.GetOr("content-length", "")) ?? 0
 			let bodyStart = sep + 4
 			for reqBuf.Len() < bodyStart + cl {
-				match conn.Recv(16384) {
-					.Ok(ch) => {
-						if ch.Len() == 0 { break }
-						AppendStringBytes(reqBuf, ch)
+				match conn.Read(reqBuf, 16384) {
+					.Ok(n) => {
+						if n == 0 { break }
 					}
 					.Err(_) => break
 				}
@@ -709,7 +708,7 @@ fun TestS3BinaryObjectRoundtripAndKeepAliveReuse(t: ^testing.Test) {
 			let bodySlice = SliceBytesToList(reqBuf, bodyStart, bodyStart + cl)
 			reqBuf = SliceBytesToList(reqBuf, bodyStart + cl, reqBuf.Len())
 
-			if parsedReq.method == "PUT" {
+			if parsedReq.0 == "PUT" {
 				stored.Clear()
 				var si: I64 = 0
 				for si < bodySlice.Len() {
@@ -718,7 +717,7 @@ fun TestS3BinaryObjectRoundtripAndKeepAliveReuse(t: ^testing.Test) {
 				}
 				let respHead = "HTTP/1.1 200 OK\r\nETag: \"bin-etag-1\"\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
 				_ = SendAllTcp(conn, respHead)
-			} else if parsedReq.path == "/bin/blob.dat" {
+			} else if parsedReq.1 == "/bin/blob.dat" {
 				let respHead = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"bin-etag-1\"\r\nContent-Length: " + I64ToString(stored.Len()) + "\r\nConnection: keep-alive\r\n\r\n"
 				_ = SendAllTcp(conn, respHead)
 				_ = SendAllTcpBytes(conn, stored)
@@ -803,6 +802,48 @@ fun AppendBytesList(dst: List[U8], src: List[U8]) {
 }
 
 @When(BuildTarget.HAS_NET)
+fun MockParseHttpRequestHead(headStr: String) -> struct(String, String, Map[String, String]) ! String {
+	let n = headStr.Len()
+	var pos: I64 = 0
+	for pos < n && headStr.ByteAt(pos) != b'\n' {
+		pos += 1
+	}
+	var lineEnd = pos
+	if lineEnd > 0 && headStr.ByteAt(lineEnd - 1) == b'\r' {
+		lineEnd -= 1
+	}
+	let reqLine = headStr.Slice(0, lineEnd)
+	let sp1 = FindSubstringFrom(reqLine, " ", 0)
+	if sp1 <= 0 { return .Err("s3 test: invalid request line") }
+	let sp2 = FindSubstringFrom(reqLine, " ", sp1 + 1)
+	if sp2 <= sp1 + 1 { return .Err("s3 test: invalid request line") }
+	let method = reqLine.Slice(0, sp1)
+	let path = reqLine.Slice(sp1 + 1, sp2)
+	if pos < n {
+		pos += 1
+	}
+	let headers: Map[String, String] = [:]
+	for pos < n {
+		var hEnd = pos
+		for hEnd < n && headStr.ByteAt(hEnd) != b'\n' {
+			hEnd += 1
+		}
+		var trimEnd = hEnd
+		if trimEnd > pos && headStr.ByteAt(trimEnd - 1) == b'\r' {
+			trimEnd -= 1
+		}
+		let line = headStr.Slice(pos, trimEnd)
+		pos = if hEnd < n { hEnd + 1 } else { n }
+		if line.Len() == 0 { continue }
+		let colon = FindSubstringFrom(line, ":", 0)
+		if colon > 0 {
+			headers.Set(TrimSpaces(line.Slice(0, colon)), TrimSpaces(line.Slice(colon + 1, line.Len())))
+		}
+	}
+	.Ok(.(method, path, headers))
+}
+
+@When(BuildTarget.HAS_NET)
 fun ReadTlsHttpRequest(var stream: tls.TlsStream) -> struct(String, List[U8]) ! String {
 	var buf: List[U8] = []
 	var sep: I64 = -1
@@ -812,8 +853,8 @@ fun ReadTlsHttpRequest(var stream: tls.TlsStream) -> struct(String, List[U8]) ! 
 		sep = FindCrlfCrlfBytes(buf, 0)
 		if sep >= 0 {
 			head = SliceBytesToString(buf, 0, sep)
-			let parsed = try http.ParseRequest(head + "\r\n\r\n")
-			let lower = LowercaseHeaders(parsed.headers)
+			let parsed = try MockParseHttpRequestHead(head)
+			let lower = LowercaseHeaders(parsed.2)
 			bodyLen = ParseI64Strict(lower.GetOr("content-length", "")) ?? 0
 			if buf.Len() >= sep + 4 + bodyLen { break }
 		}
@@ -840,14 +881,14 @@ fun TestLoopbackTlsHttpsEndToEndWithCustomCa(t: ^testing.Test) {
 	srvCfg.alpnProtocols = ["http/1.1"]
 	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
 
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("TLS listener failed: " + e)
+			t.Fail("TLS listener failed: " + e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let sendBytes: List[U8] = [0 as U8, 1 as U8, 127 as U8, 128 as U8, 254 as U8, 255 as U8, b'O', b'K']
 	let expectedSha = Sha256HexBytes(sendBytes)
 
@@ -1005,14 +1046,14 @@ fun TestLoopbackTlsHttpsRejectsUntrustedCertificate(t: ^testing.Test) {
 	}
 	srvCfg.alpnProtocols = ["http/1.1"]
 
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("TLS listener failed: " + e)
+			t.Fail("TLS listener failed: " + e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		let tcp = match listener.Accept() {
 			.Ok(c) => c
@@ -1261,21 +1302,21 @@ fun TestHttpMethodValidationRejectsInvalidAndAcceptsCustom(t: ^testing.Test) {
 
 	let validMethods: List[String] = ["GET", "PUT", "POST", "HEAD", "DELETE", "PATCH", "OPTIONS", "PROPFIND", "get"]
 	let expectedMethods: List[String] = ["GET", "PUT", "POST", "HEAD", "DELETE", "PATCH", "OPTIONS", "PROPFIND", "GET"]
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("method listener failed: " + e)
+			t.Fail("method listener failed: " + e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		var i: I64 = 0
 		for i < expectedMethods.Len() {
 			match listener.Accept() {
 				.Ok(c) => {
 					var conn = c
-					conn.SetReadTimeoutMs(3000)
+					conn.SetReadTimeout(time.Duration.FromMillis(3000))
 					match MockReadHttpRequest(conn) {
 						.Ok(req) => {
 							if !req.0.StartsWith(expectedMethods[i] + " ") {
@@ -1343,21 +1384,21 @@ fun TestPlainHttpResponseBoundsRejectOversizedHeaderAndBody(t: ^testing.Test) {
 	responses.Push("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
 	let total = responses.Len()
 
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("bounds listener failed: " + e)
+			t.Fail("bounds listener failed: " + e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		var idx: I64 = 0
 		for idx < total {
 			match listener.Accept() {
 				.Ok(c) => {
 					var conn = c
-					conn.SetReadTimeoutMs(2000)
+					conn.SetReadTimeout(time.Duration.FromMillis(2000))
 					match MockReadHttpRequest(conn) {
 						.Ok(_) => {}
 						.Err(_) => {
@@ -1421,27 +1462,26 @@ fun TestS3ClientStructLiteralDefaults(t: ^testing.Test) {
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestS3TruncatedResponsesReturnError(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		var idx: I64 = 0
 		for idx < 2 {
 			match listener.Accept() {
 				.Ok(c) => {
 					var conn = c
-					conn.SetReadTimeoutMs(2000)
+					conn.SetReadTimeout(time.Duration.FromMillis(2000))
 					var reqBuf: List[U8] = []
 					for FindCrlfCrlfBytes(reqBuf, 0) < 0 {
-						match conn.Recv(4096) {
-							.Ok(ch) => {
-								if ch.Len() == 0 { break }
-								AppendStringBytes(reqBuf, ch)
+						match conn.Read(reqBuf, 4096) {
+							.Ok(n) => {
+								if n == 0 { break }
 							}
 							.Err(_) => break
 						}
@@ -1484,6 +1524,7 @@ fun TestS3TruncatedResponsesReturnError(t: ^testing.Test) {
 
 @When(BuildTarget.HAS_NET)
 fun MockReadHttpRequest(conn: net.TcpStream) -> struct(String, List[U8]) ! String {
+	var c = conn
 	var buf: List[U8] = []
 	var sep: I64 = -1
 	var reqHead = ""
@@ -1492,17 +1533,16 @@ fun MockReadHttpRequest(conn: net.TcpStream) -> struct(String, List[U8]) ! Strin
 		sep = FindCrlfCrlfBytes(buf, 0)
 		if sep >= 0 {
 			reqHead = SliceBytesToString(buf, 0, sep)
-			let parsed = try http.ParseRequest(reqHead + "\r\n\r\n")
-			let lower = LowercaseHeaders(parsed.headers)
+			let parsed = try MockParseHttpRequestHead(reqHead)
+			let lower = LowercaseHeaders(parsed.2)
 			bodyLen = ParseI64Strict(lower.GetOr("content-length", "")) ?? 0
 			if buf.Len() >= sep + 4 + bodyLen { break }
 		}
-		match conn.Recv(16384) {
-			.Ok(ch) => {
-				if ch.Len() == 0 { return .Err("s3 test: unexpected EOF reading request") }
-				AppendStringBytes(buf, ch)
+		match c.Read(buf, 16384) {
+			.Ok(n) => {
+				if n == 0 { return .Err("s3 test: unexpected EOF reading request") }
 			}
-			.Err(e) => return .Err(e)
+			.Err(e) => return .Err(e.message)
 		}
 	}
 	let body = SliceBytesToList(buf, sep + 4, sep + 4 + bodyLen)
@@ -1512,45 +1552,45 @@ fun MockReadHttpRequest(conn: net.TcpStream) -> struct(String, List[U8]) ! Strin
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestTakePooledConnSwapRemoveReturnsMatchedEntry(t: ^testing.Test) {
-	var l1 = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var l1 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener 1 failed: " + e)
+			t.Fail("listener 1 failed: " + e.message)
 			return
 		}
 	}
-	var l2 = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var l2 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener 2 failed: " + e)
+			t.Fail("listener 2 failed: " + e.message)
 			return
 		}
 	}
-	let clientA = match net.TcpStream.Connect("127.0.0.1", l1.Port()) {
+	let clientA = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), l1.Port())) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("connect A failed: " + e)
+			t.Fail("connect A failed: " + e.message)
 			return
 		}
 	}
 	var peerA = match l1.Accept() {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("accept A failed: " + e)
+			t.Fail("accept A failed: " + e.message)
 			return
 		}
 	}
-	let clientB = match net.TcpStream.Connect("127.0.0.1", l2.Port()) {
+	let clientB = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), l2.Port())) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("connect B failed: " + e)
+			t.Fail("connect B failed: " + e.message)
 			return
 		}
 	}
 	var peerB = match l2.Accept() {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("accept B failed: " + e)
+			t.Fail("accept B failed: " + e.message)
 			return
 		}
 	}
@@ -1612,21 +1652,21 @@ fun TestInvalidContentLengthResponsesRejected(t: ^testing.Test) {
 	let goodResponses: List[String] = ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello", "HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\nConnection: close\r\n\r\nhello"]
 	let total = badResponses.Len() + goodResponses.Len()
 
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		var idx: I64 = 0
 		for idx < total {
 			match listener.Accept() {
 				.Ok(c) => {
 					var conn = c
-					conn.SetReadTimeoutMs(2000)
+					conn.SetReadTimeout(time.Duration.FromMillis(2000))
 					match MockReadHttpRequest(conn) {
 						.Ok(_) => {}
 						.Err(_) => {
@@ -1682,10 +1722,10 @@ fun TestInvalidContentLengthResponsesRejected(t: ^testing.Test) {
 
 @When(BuildTarget.HAS_NET)
 fun VerifyReusedConnNonIdempotentNoReplay(t: ^testing.Test, method: String) -> Bool {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.message)
 			return false
 		}
 	}
@@ -1697,7 +1737,7 @@ fun VerifyReusedConnNonIdempotentNoReplay(t: ^testing.Test, method: String) -> B
 				return -1
 			}
 		}
-		conn.SetReadTimeoutMs(3000)
+		conn.SetReadTimeout(time.Duration.FromMillis(3000))
 		// Seed request establishes the pooled keep-alive connection.
 		match MockReadHttpRequest(conn) {
 			.Ok(_) => {}
@@ -1728,11 +1768,12 @@ fun VerifyReusedConnNonIdempotentNoReplay(t: ^testing.Test, method: String) -> B
 				return 0
 			}
 		}
-		probeConn.SetReadTimeoutMs(600)
+		probeConn.SetReadTimeout(time.Duration.FromMillis(600))
 		var replaySeen: I64 = 0
-		match probeConn.Recv(4096) {
-			.Ok(ch) => {
-				if ch.Len() > 0 {
+		let probeBuf: List[U8] = []
+		match probeConn.Read(probeBuf, 4096) {
+			.Ok(n) => {
+				if n > 0 {
 					replaySeen = 1
 				}
 			}
@@ -1742,7 +1783,7 @@ fun VerifyReusedConnNonIdempotentNoReplay(t: ^testing.Test, method: String) -> B
 		replaySeen
 	}
 
-	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AK_REUSE", "SECRET_REUSE")
+	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port as I64), "AK_REUSE", "SECRET_REUSE")
 	let client = S3Client.New(cfg).WithTimeoutMs(1500).WithKeepAlive(true)
 	let emptyQ: List[QueryParam] = []
 	let emptyH: Map[String, String] = [:]
@@ -1769,7 +1810,7 @@ fun VerifyReusedConnNonIdempotentNoReplay(t: ^testing.Test, method: String) -> B
 	t.Assert(failed, "expected reused-connection failure for " + method + " to return an error without replay")
 
 	// Unblock the probe accept if the client correctly did not reconnect.
-	if let .Ok(probeConnOpt) = net.TcpStream.Connect("127.0.0.1", port) {
+	if let .Ok(probeConnOpt) = net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
 		var probe = probeConnOpt
 		probe.Close()
 	}
@@ -1790,14 +1831,14 @@ fun TestReusedConnFailureDoesNotReplayNonIdempotent(t: ^testing.Test) {
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestReusedConnReadFailureRetriesSafeGet(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		var conn = match listener.Accept() {
 			.Ok(c) => c
@@ -1805,7 +1846,7 @@ fun TestReusedConnReadFailureRetriesSafeGet(t: ^testing.Test) {
 				return -1
 			}
 		}
-		conn.SetReadTimeoutMs(3000)
+		conn.SetReadTimeout(time.Duration.FromMillis(3000))
 		match MockReadHttpRequest(conn) {
 			.Ok(_) => {}
 			.Err(_) => {
@@ -1829,7 +1870,7 @@ fun TestReusedConnReadFailureRetriesSafeGet(t: ^testing.Test) {
 				return -2
 			}
 		}
-		retryConn.SetReadTimeoutMs(3000)
+		retryConn.SetReadTimeout(time.Duration.FromMillis(3000))
 		match MockReadHttpRequest(retryConn) {
 			.Ok(_) => {}
 			.Err(_) => {
@@ -1867,10 +1908,10 @@ fun TestReusedConnReadFailureRetriesSafeGet(t: ^testing.Test) {
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestSendAllTcpStringAndBytesHelpers(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("send-all listener failed: " + e)
+			t.Fail("send-all listener failed: " + e.message)
 			return
 		}
 	}
@@ -1907,13 +1948,12 @@ fun TestSendAllTcpStringAndBytesHelpers(t: ^testing.Test) {
 				return 0
 			}
 		}
-		conn.SetReadTimeoutMs(3000)
+		conn.SetReadTimeout(time.Duration.FromMillis(3000))
 		let received: List[U8] = []
 		for received.Len() < expectedLen {
-			match conn.Recv(16384) {
-				.Ok(ch) => {
-					if ch.Len() == 0 { break }
-					AppendStringBytes(received, ch)
+			match conn.Read(received, 16384) {
+				.Ok(n) => {
+					if n == 0 { break }
 				}
 				.Err(_) => break
 			}
@@ -1926,10 +1966,10 @@ fun TestSendAllTcpStringAndBytesHelpers(t: ^testing.Test) {
 		}
 	}
 
-	var conn = match net.TcpStream.Connect("127.0.0.1", port) {
+	var conn = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("send-all connect failed: " + e)
+			t.Fail("send-all connect failed: " + e.message)
 			listener.Close()
 			return
 		}
@@ -1988,20 +2028,20 @@ fun StressMockHandleConn(conn: net.TcpStream, handled: Mutex[I64]) -> I64 {
 	defer {
 		c.Close()
 	}
-	c.SetReadTimeoutMs(5000)
+	c.SetReadTimeout(time.Duration.FromMillis(5000))
 	for true {
 		let req = match MockReadHttpRequest(c) {
 			.Ok(r) => r
 			.Err(_) => return 0
 		}
-		let parsed = match http.ParseRequest(req.0 + "\r\n\r\n") {
+		let parsed = match MockParseHttpRequestHead(req.0) {
 			.Ok(r) => r
 			.Err(_) => return 0
 		}
 		handled.With((n) => {
 			*n += 1
 		})
-		let body = "ok:" + parsed.method + ":" + parsed.path
+		let body = "ok:" + parsed.0 + ":" + parsed.1
 		let resp = "HTTP/1.1 200 OK\r\nContent-Length: " + I64ToString(body.Len()) + "\r\nConnection: keep-alive\r\n\r\n" + body
 		match SendAllTcp(c, resp) {
 			.Ok(_) => {}
@@ -2050,10 +2090,10 @@ fun StressMockServe(listener: net.TcpListener, stop: Mutex[Bool], handled: Mutex
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestConcurrentKeepAlivePoolReuseStress(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("stress listener failed: " + e)
+			t.Fail("stress listener failed: " + e.message)
 			return
 		}
 	}
@@ -2062,7 +2102,7 @@ fun TestConcurrentKeepAlivePoolReuseStress(t: ^testing.Test) {
 	let handled = Mutex[I64].New(0)
 	let srvTask = spawn StressMockServe(listener, stop, handled)
 
-	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AKIA_STRESS", "SECRET_STRESS")
+	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port as I64), "AKIA_STRESS", "SECRET_STRESS")
 	let client = S3Client.New(cfg).WithTimeoutMs(3000).WithKeepAlive(true)
 	let workerCount: I64 = 8
 	let requestsPerWorker: I64 = 20
@@ -2120,7 +2160,7 @@ fun TestConcurrentKeepAlivePoolReuseStress(t: ^testing.Test) {
 		*s = true
 	})
 	// Wake the server's blocked Accept so it can exit without racing listener.Close().
-	if let .Ok(wakeOpt) = net.TcpStream.Connect("127.0.0.1", port) {
+	if let .Ok(wakeOpt) = net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
 		var wake = wakeOpt
 		wake.Close()
 	}

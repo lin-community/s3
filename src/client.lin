@@ -207,12 +207,13 @@ struct SendAttempt {
 /// Writes all of `data` to `conn`, recording how many bytes reached the socket before any error.
 /// This is the single shared send-all loop used by both string and raw-byte paths.
 fun TrySendAllTcp(conn: net.TcpStream, data: String) -> SendAttempt {
-	let total = data.Len()
+	var c = conn
+	let bytes = data.Bytes()
+	let total = bytes.Len()
 	if total == 0 { return SendAttempt{ sent: 0; err: "" } }
 	var offset: I64 = 0
 	for offset < total {
-		let chunk = if offset == 0 { data } else { data.Slice(offset, total) }
-		match conn.Send(chunk) {
+		match c.Write(bytes[offset..total]) {
 			.Ok(sent) => {
 				if sent <= 0 {
 					return SendAttempt{ sent: offset; err: "s3: tcp connection closed during send" }
@@ -220,7 +221,7 @@ fun TrySendAllTcp(conn: net.TcpStream, data: String) -> SendAttempt {
 				offset += sent
 			}
 			.Err(e) => {
-				return SendAttempt{ sent: offset; err: e }
+				return SendAttempt{ sent: offset; err: e.message }
 			}
 		}
 	}
@@ -346,15 +347,69 @@ fun ValidateResponseContentLength(headStr: String) -> I64 ! String {
 /// Parses an HTTP/1.1 status line and header block once (without touching any body bytes).
 fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String], Map[String, String], I64) ! String {
 	let contentLength = try ValidateResponseContentLength(headStr)
-	let parsed = try http.ParseResponse(headStr + "\r\n\r\n")
-	let lower = LowercaseHeaders(parsed.headers)
-	.Ok(.(parsed.status, parsed.statusText, parsed.headers, lower, contentLength))
+	let n = headStr.Len()
+	var pos: I64 = 0
+	for pos < n && headStr.ByteAt(pos) != b'\n' {
+		pos += 1
+	}
+	var statusEnd = pos
+	if statusEnd > 0 && headStr.ByteAt(statusEnd - 1) == b'\r' {
+		statusEnd -= 1
+	}
+	let statusLine = headStr.Slice(0, statusEnd)
+	if statusLine.Len() < 12 || !statusLine.StartsWith("HTTP/1.") {
+		return .Err("s3: invalid HTTP status line")
+	}
+	let minor = statusLine.ByteAt(7)
+	if minor != b'1' && minor != b'0' || statusLine.ByteAt(8) != b' ' {
+		return .Err("s3: invalid HTTP version in status line")
+	}
+	let d0 = statusLine.ByteAt(9)
+	let d1 = statusLine.ByteAt(10)
+	let d2 = statusLine.ByteAt(11)
+	if d0 < b'0' || d0 > b'9' || d1 < b'0' || d1 > b'9' || d2 < b'0' || d2 > b'9' {
+		return .Err("s3: invalid HTTP status code")
+	}
+	let status = (d0 - b'0') as I64 * 100 + (d1 - b'0') as I64 * 10 + (d2 - b'0') as I64
+	if status < 100 || status > 599 {
+		return .Err("s3: HTTP status code out of range")
+	}
+	var statusText = ""
+	if statusLine.Len() > 12 {
+		if statusLine.ByteAt(12) != b' ' { return .Err("s3: invalid HTTP status line") }
+		statusText = statusLine.Slice(13, statusLine.Len())
+	}
+	if pos < n {
+		pos += 1
+	}
+	let headers: Map[String, String] = [:]
+	let lower: Map[String, String] = [:]
+	for pos < n {
+		var lineEnd = pos
+		for lineEnd < n && headStr.ByteAt(lineEnd) != b'\n' {
+			lineEnd += 1
+		}
+		var trimEnd = lineEnd
+		if trimEnd > pos && headStr.ByteAt(trimEnd - 1) == b'\r' {
+			trimEnd -= 1
+		}
+		let line = headStr.Slice(pos, trimEnd)
+		pos = if lineEnd < n { lineEnd + 1 } else { n }
+		if line.Len() == 0 { continue }
+		let colon = FindSubstringFrom(line, ":", 0)
+		if colon <= 0 { return .Err("s3: malformed HTTP response header") }
+		let name = TrimSpaces(line.Slice(0, colon))
+		let val = TrimSpaces(line.Slice(colon + 1, line.Len()))
+		headers.Set(name, val)
+		lower.Set(AsciiToLower(name), val)
+	}
+	.Ok(.(status, statusText, headers, lower, contentLength))
 }
 
 /// Reads an HTTP/1.1 response from `conn` in O(n) time without re-scanning or re-parsing headers.
 /// Returns the parsed response and any unconsumed trailing bytes (for keep-alive reuse).
 fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: Bool, timeoutMs: I64) -> struct(RawHttpResponse, List[U8]) ! String {
-	conn.SetReadTimeoutMs(if timeoutMs > 0 { timeoutMs } else { DEFAULT_TIMEOUT_MS })
+	conn.SetReadTimeout(time.Duration.FromMillis(if timeoutMs > 0 { timeoutMs } else { DEFAULT_TIMEOUT_MS }))
 	let buf: List[U8] = []
 	var initIdx: I64 = 0
 	for initIdx < initialBuf.Len() {
@@ -546,13 +601,12 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 			}
 		}
 
-		match conn.Recv(HTTP_RECV_CHUNK_SIZE) {
-			.Ok(chunk) => {
-				if chunk.Len() == 0 { break }
-				AppendStringBytes(buf, chunk)
+		match conn.Read(buf, HTTP_RECV_CHUNK_SIZE) {
+			.Ok(got) => {
+				if got == 0 { break }
 			}
 			.Err(e) => {
-				if !headerParsed { return .Err("s3: http recv failed: " + e) }
+				if !headerParsed { return .Err("s3: http recv failed: " + e.message) }
 				break
 			}
 		}
@@ -747,16 +801,19 @@ def S3Client {
 	/// Closes and clears all idle keep-alive TCP connections held by this client.
 	pub fun Close(self) {
 		// Drain the pooled list under the lock, then close sockets outside it.
-		let toClose = box List[PooledTcpConn].New()
+		let toClose: List[PooledTcpConn] = []
 		self.pool.With((p) => {
-			for (*p).Len() > 0 {
-				(*toClose).Push((*p).Pop())
+			var idx: I64 = 0
+			for idx < (*p).Len() {
+				toClose.Push((*p)[idx])
+				idx += 1
 			}
+			(*p).Clear()
 		})
 		var i: I64 = 0
-		for i < (*toClose).Len() {
-			var entry = (*toClose)[i]
-			entry.conn.Close()
+		for i < toClose.Len() {
+			var c = toClose[i].conn
+			c.Close()
 			i += 1
 		}
 	}
@@ -906,7 +963,7 @@ def S3Client {
 		if self.keepAlive {
 			if let .Some(pooled) = self.TakePooledConn(target.host, target.port) {
 				var reusedConn = pooled.conn
-				reusedConn.SetWriteTimeoutMs(if self.timeoutMs > 0 { self.timeoutMs } else { DEFAULT_TIMEOUT_MS })
+				reusedConn.SetWriteTimeout(time.Duration.FromMillis(if self.timeoutMs > 0 { self.timeoutMs } else { DEFAULT_TIMEOUT_MS }))
 				var attempt = TrySendAllTcp(reusedConn, headStr)
 				if attempt.err == "" && bodyLen > 0 {
 					let bodyAttempt = match bodyStrOpt {
@@ -946,9 +1003,16 @@ def S3Client {
 			}
 		}
 
-		let ip = try net.ResolveHost(target.host)
-		var conn = try net.TcpStream.Connect(ip, target.port)
-		conn.SetWriteTimeoutMs(if self.timeoutMs > 0 { self.timeoutMs } else { DEFAULT_TIMEOUT_MS })
+		let ips = match net.Resolve(target.host) {
+			.Ok(addrs) => addrs
+			.Err(e) => return .Err(e.message)
+		}
+		if ips.Len() == 0 { return .Err("s3: failed to resolve host: " + target.host) }
+		var conn = match net.TcpStream.Connect(net.SocketAddr.New(ips[0], target.port as U16)) {
+			.Ok(c) => c
+			.Err(e) => return .Err(e.message)
+		}
+		conn.SetWriteTimeout(time.Duration.FromMillis(if self.timeoutMs > 0 { self.timeoutMs } else { DEFAULT_TIMEOUT_MS }))
 
 		if let .Err(e) = SendAllTcp(conn, headStr) {
 			conn.Close()

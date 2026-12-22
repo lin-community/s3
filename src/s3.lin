@@ -5,7 +5,7 @@
 //! and has zero OS or networking dependencies.
 
 import hmac
-import std.sort
+import core.sort
 
 /// AWS Signature Version 4 algorithm identifier.
 pub const SIGV4_ALGORITHM: String = "AWS4-HMAC-SHA256"
