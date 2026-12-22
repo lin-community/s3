@@ -4,18 +4,18 @@ Pure-Lin S3-compatible object storage client with built-in AWS Signature Version
 
 ## Features
 
-- **Pure Lin with zero external binaries; depends only on the pure-Lin `lin-community/hmac` and `lin-community/tls` packages**: AWS SigV4 signer (HMAC-SHA256/SHA-256/hex helpers via `lin-community/hmac`), RFC 3986 URI/query canonicalizer, UTC calendar formatter, S3 XML parser, and an HTTPS transport backed by `lin-community/tls`.
+- **Pure Lin with zero external binaries; depends only on the pure-Lin `lin-community/hmac` and `lin-community/tls` packages**: AWS SigV4 signer with stack-allocated `Array[U8, 32]` SHA-256/HMAC-SHA256 digests and `Slice[U8]` inputs (`std.hash` / `std.encoding`, no `List[U8]`/`String` glue on the signing path), RFC 3986 URI/query canonicalizer, UTC calendar formatter, S3 XML parser, and an HTTPS transport backed by `lin-community/tls`.
 - **Verified against AWS SigV4 Test Suite**: Exact match on official AWS S3 SigV4 `GET`, `PUT`, `GET Bucket (List Objects)`, `GET Bucket Lifecycle`, and `Presigned GET URL` vectors, including `UNSIGNED-PAYLOAD` and STS `X-Amz-Security-Token` support.
-- **Multi-Provider Endpoint Routing**: Supports both **path-style** and **virtual-hosted-style** addressing out of the box (`S3Config.Aws`, `S3Config.Minio`, `S3Config.R2`, `S3Config.AliyunOss`, or custom `S3Config.New`).
+- **Multi-Provider Endpoint Routing**: Supports both **path-style** and **virtual-hosted-style** addressing out of the box (`S3Config.Aws`, `S3Config.Minio`, `S3Config.R2`, `S3Config.AliyunOss`, or custom `S3Config.New`), including bracketed IPv6 endpoints such as `http://[::1]:9000` in path-style mode.
 - **Presigned URLs**: `PresignGet`, `PresignPut`, and deterministic `PresignGetAt` / `PresignPutAt` / `PresignUrlAt`.
 - **S3 XML Parser**: Parses `ListObjectsV2` (`<ListBucketResult>` with `<Contents>`, `<CommonPrefixes>`, `IsTruncated`, `NextContinuationToken`, and XML entity unescaping) and S3 `<Error>` payloads (`Code`, `Message`, `Resource`, `RequestId`, `HostId`).
-- **S3 Client (`@When(BuildTarget.HAS_NET)`)**: `GetObject`, `PutObject`, `HeadObject`, `DeleteObject`, `ListObjectsV2`, `CreateBucket`, `DeleteBucket`, and extensible `DoSignedRequest`.
+- **S3 Client (`@When(BuildTarget.HAS_NET)`)**: `GetObject`, `PutObject`, `HeadObject`, `DeleteObject`, `ListObjectsV2`, `CreateBucket`, `DeleteBucket`, and extensible `DoSignedRequest`. Plain HTTP uses the `std.net` v2 zero-copy write path (`io.WriteAll` over `Slice[U8]` / `tcp.Read`) with IPv4/IPv6 resolution (`net.Resolve` + `ConnectWith`).
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/s3" = "0.1.4"
+"lin-community/s3" = "0.1.6"
 ```
 
 ```bash
@@ -61,7 +61,7 @@ pub fun Main() -> I64 {
 
 ## Transport, TLS, and Response Limits
 
-- **HTTPS over pure-Lin TLS**: `https://` requests (AWS S3, Cloudflare R2, Aliyun OSS, and other TLS endpoints) are sent through the pure-Lin `lin-community/tls` HTTP/1.1 client using TLS 1.3, with no external binary or subprocess. Plain `http://` endpoints use the built-in `std.net` client with optional keep-alive connection pooling.
+- **HTTPS over pure-Lin TLS**: `https://` requests (AWS S3, Cloudflare R2, Aliyun OSS, and other TLS endpoints) are sent through the pure-Lin `lin-community/tls` HTTP/1.1 client using TLS 1.3, with no external binary or subprocess. Plain `http://` endpoints use the built-in `std.net` v2 client (`net.Resolve` + `ConnectWith` with connect timeout/`TCP_NODELAY`, `io.WriteAll` over `Slice[U8]`, `tcp.Read` append buffers, IPv4/IPv6) with optional keep-alive connection pooling.
 - **Certificate verification and custom CAs**: server certificates and hostnames are verified by default. Provide a PEM-encoded custom root CA bundle with `S3Config.WithRootCaPem(pem)` or `S3Client.WithRootCaPem(pem)`; invalid or untrusted certificates are rejected.
 - **Timeouts**: configure socket and TLS read/write timeouts per client with `S3Client.WithTimeoutMs(timeoutMs)` (default 15000 ms).
 - **Bounded responses**: both HTTP and HTTPS transports enforce a 64 KiB response header limit and a 64 MiB response body limit with bounded reads; oversized, malformed, or truncated responses return an explicit error.
@@ -71,6 +71,7 @@ pub fun Main() -> I64 {
 - **HTTP/1.1 only**: both transports speak HTTP/1.1; HTTP/2 and HTTP/3 are not supported.
 - **HTTPS connections are per-request**: keep-alive connection pooling applies only to plain `http://` endpoints; each `https://` request opens a fresh TLS connection.
 - **TLS 1.3 only**: HTTPS relies on the `lin-community/tls` implementation, which negotiates TLS 1.3 and ALPN `http/1.1`.
+- **IPv6 literals require path-style**: bracketed IPv6 endpoints (`http://[::1]:9000`) must use path-style addressing (`S3Config.Minio` or `WithPathStyle(true)`); virtual-hosted-style `bucket.[::1]` is rejected.
 
 ## License
 

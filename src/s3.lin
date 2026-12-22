@@ -1,11 +1,13 @@
 //! Pure-Lin AWS Signature Version 4 (SigV4) signer, S3 presigned URL generator,
 //! endpoint URL router (path-style & virtual-hosted-style), and S3 XML parser.
 //!
-//! This core module depends only on `std.sort` and the pure-Lin `lin-community/hmac` package,
-//! and has zero OS or networking dependencies.
+//! This core module depends only on `core.sort`, `std.hash`, and `std.encoding`,
+//! and has zero OS or networking dependencies. SHA-256 and HMAC-SHA256 use
+//! stack-allocated `Array[U8, 32]` digests and `Slice[U8]` inputs for zero-heap-allocation SigV4.
 
-import hmac
 import core.sort
+import std.encoding
+import std.hash
 
 /// AWS Signature Version 4 algorithm identifier.
 pub const SIGV4_ALGORITHM: String = "AWS4-HMAC-SHA256"
@@ -29,52 +31,133 @@ const MAX_TCP_PORT: I64 = 65535
 const BUCKET_MIN_LEN: I64 = 3
 const BUCKET_MAX_LEN: I64 = 63
 
+// Uppercase RFC 3986 percent-encoding table in .rodata (zero per-call allocation).
+const HEX_UPPER: Slice[U8] = b"0123456789ABCDEF"
+
 // --- Pure-Lin Byte / String / Crypto Helpers ---
 
 fun StringToBytes(s: String) -> List[U8] {
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
-	}
+	let n = s.Len()
+	if n == 0 { return [] }
+	let out = List[U8].WithCapacity(n)
+	out.AppendSlice(s.Bytes())
 	out
 }
 
 fun BytesToString(bytes: List[U8]) -> String {
-	let sb = StringBuilder.New()
-	var i: I64 = 0
-	for i < bytes.Len() {
-		sb.AppendByte(bytes[i])
-		i += 1
+	String.FromBytes(bytes.AsSlice())
+}
+
+fun Array32ToList(a: Array[U8, 32]) -> List[U8] {
+	let out = List[U8].WithCapacity(32)
+	out.AppendSlice(a.AsSlice())
+	out
+}
+
+/// Builds the padded 64-byte HMAC-SHA256 key block from a raw key slice entirely on the stack.
+@NoGC
+fun HmacSha256KeyBlock(key: Slice[U8]) -> Array[U8, 64] {
+	var block = Array[U8, 64].Zero()
+	if key.Len() > 64 {
+		let kh = hash.Sha256(key)
+		var i: I64 = 0
+		for i < 32 {
+			block[i] = kh[i]
+			i += 1
+		}
+	} else {
+		var i: I64 = 0
+		for i < key.Len() {
+			block[i] = key[i]
+			i += 1
+		}
 	}
-	sb.Build()
+	block
 }
 
-/// Encodes raw bytes as a lowercase hexadecimal string.
+/// Builds the padded 64-byte HMAC-SHA256 key block from a two-part key (`prefix || suffix`) without concatenation.
+@NoGC
+fun HmacSha256KeyBlockPair(prefix: Slice[U8], suffix: Slice[U8]) -> Array[U8, 64] {
+	var block = Array[U8, 64].Zero()
+	let total = prefix.Len() + suffix.Len()
+	if total > 64 {
+		var h = hash.Sha256Hasher.New()
+		h.Update(prefix)
+		h.Update(suffix)
+		let kh = h.Finish()
+		var i: I64 = 0
+		for i < 32 {
+			block[i] = kh[i]
+			i += 1
+		}
+	} else {
+		var i: I64 = 0
+		for i < prefix.Len() {
+			block[i] = prefix[i]
+			i += 1
+		}
+		var j: I64 = 0
+		for j < suffix.Len() {
+			block[prefix.Len() + j] = suffix[j]
+			j += 1
+		}
+	}
+	block
+}
+
+/// Computes RFC 2104 HMAC-SHA256 over `data` with a prepared key block, returning a stack-allocated 32-byte array.
+@NoGC
+fun HmacSha256Block(kBlock: Array[U8, 64], data: Slice[U8]) -> Array[U8, 32] {
+	var ipad = Array[U8, 64].Zero()
+	var opad = Array[U8, 64].Zero()
+	var j: I64 = 0
+	for j < 64 {
+		ipad[j] = kBlock[j] ^ 0x36 as U8
+		opad[j] = kBlock[j] ^ 0x5c as U8
+		j += 1
+	}
+	var inner = hash.Sha256Hasher.New()
+	inner.Update(ipad.AsSlice())
+	inner.Update(data)
+	let innerDigest = inner.Finish()
+	var outer = hash.Sha256Hasher.New()
+	outer.Update(opad.AsSlice())
+	outer.Update(innerDigest.AsSlice())
+	outer.Finish()
+}
+
+/// Computes raw HMAC-SHA256 of `data` under `key` with zero intermediate heap allocation.
+fun HmacSha256Slices(key: Slice[U8], data: Slice[U8]) -> Array[U8, 32] {
+	HmacSha256Block(HmacSha256KeyBlock(key), data)
+}
+
+/// Encodes raw bytes as a lowercase hexadecimal string via `std.encoding`.
 pub fun BytesToHex(bytes: List[U8]) -> String {
-	hmac.BytesToHex(bytes)
+	encoding.HexEncode(bytes.AsSlice())
 }
 
-/// Computes the lowercase hex SHA-256 digest of `data` via `lin-community/hmac`.
+/// Computes the lowercase hex SHA-256 digest of `data` via stack-allocated `std.hash`.
 pub fun Sha256Hex(data: String) -> String {
-	hmac.Sha256Hex(data)
+	hash.Sha256Hex(data.Bytes())
 }
 
-/// Computes the lowercase hex SHA-256 digest of raw bytes `data` via `lin-community/hmac`.
+/// Computes the lowercase hex SHA-256 digest of raw bytes `data` via stack-allocated `std.hash`.
 pub fun Sha256HexBytes(data: List[U8]) -> String {
 	if data.Len() == 0 { return EMPTY_SHA256_HEX }
-	hmac.BytesToHex(hmac.Sha256Bytes(data))
+	hash.Sha256Hex(data.AsSlice())
 }
 
 /// Computes RFC 2104 HMAC-SHA256 of `msg` using raw `key` bytes (returns 32 bytes).
 pub fun HmacSha256Bytes(key: List[U8], msg: String) -> List[U8] {
-	hmac.HmacSha256Bytes(key, hmac.StringToBytes(msg))
+	let mac = HmacSha256Slices(key.AsSlice(), msg.Bytes())
+	Array32ToList(mac)
 }
 
 /// Computes RFC 2104 HMAC-SHA256 of `msg` using raw `key` bytes as a 64-char lowercase hex string.
 pub fun HmacSha256Hex(key: List[U8], msg: String) -> String {
-	hmac.BytesToHex(HmacSha256Bytes(key, msg))
+	// WORKAROUND(lin): bind returned Array before .AsSlice(); see LIN_ISSUES.md #ISSUE-056
+	let mac = HmacSha256Slices(key.AsSlice(), msg.Bytes())
+	encoding.HexEncode(mac.AsSlice())
 }
 
 fun AsciiToLower(s: String) -> String {
@@ -120,7 +203,7 @@ fun TrimSpaces(s: String) -> String {
 	for b > a && IsAsciiSpace(s.ByteAt(b - 1)) {
 		b -= 1
 	}
-	s.Slice(a, b)
+	s[a..b]
 }
 
 /// AWS SigV4 Trimall: trims leading/trailing spaces and collapses sequential internal whitespace to a single space.
@@ -290,7 +373,6 @@ fun IsUnreservedRfc3986(b: U8) -> Bool {
 ///
 /// When `encodeSlash` is `false`, `'/'` characters are preserved for S3 Canonical URI paths.
 pub fun UriEncode(input: String, encodeSlash: Bool) -> String {
-	let hex = "0123456789ABCDEF"
 	let sb = StringBuilder.New()
 	var i: I64 = 0
 	for i < input.Len() {
@@ -300,8 +382,8 @@ pub fun UriEncode(input: String, encodeSlash: Bool) -> String {
 		} else {
 			let v = b as I64
 			sb.AppendByte(b'%')
-			sb.AppendByte(hex.ByteAt(v >> 4 & 15))
-			sb.AppendByte(hex.ByteAt(v & 15))
+			sb.AppendByte(HEX_UPPER[v >> 4 & 15])
+			sb.AppendByte(HEX_UPPER[v & 15])
 		}
 		i += 1
 	}
@@ -398,13 +480,18 @@ pub struct SigV4Result {
 	pub headers: Map[String, String]
 }
 
+/// Derives the stack-allocated 32-byte AWS SigV4 signing key without intermediate heap allocations.
+fun DeriveSigningKeyArray(secretKey: String, dateStamp: String, region: String, service: String) -> Array[U8, 32] {
+	let kSecretBlock = HmacSha256KeyBlockPair("AWS4".Bytes(), secretKey.Bytes())
+	let kDate = HmacSha256Block(kSecretBlock, dateStamp.Bytes())
+	let kRegion = HmacSha256Block(HmacSha256KeyBlock(kDate.AsSlice()), region.Bytes())
+	let kService = HmacSha256Block(HmacSha256KeyBlock(kRegion.AsSlice()), service.Bytes())
+	HmacSha256Block(HmacSha256KeyBlock(kService.AsSlice()), "aws4_request".Bytes())
+}
+
 /// Derives the 32-byte AWS SigV4 signing key (`HMAC("AWS4"+secret -> date -> region -> service -> "aws4_request")`).
 pub fun DeriveSigningKey(secretKey: String, dateStamp: String, region: String, service: String) -> List[U8] {
-	let kSecret = StringToBytes("AWS4" + secretKey)
-	let kDate = HmacSha256Bytes(kSecret, dateStamp)
-	let kRegion = HmacSha256Bytes(kDate, region)
-	let kService = HmacSha256Bytes(kRegion, service)
-	HmacSha256Bytes(kService, "aws4_request")
+	Array32ToList(DeriveSigningKeyArray(secretKey, dateStamp, region, service))
 }
 
 fun ValidateAmzDate(amzDate: String) -> Unit ! String {
@@ -475,14 +562,14 @@ fun BuildStringToSign(amzDate: String, credentialScope: String, canonicalRequest
 	stsSb.AppendByte(b'\n')
 	stsSb.Append(credentialScope)
 	stsSb.AppendByte(b'\n')
-	stsSb.Append(Sha256Hex(canonicalRequest))
+	stsSb.Append(hash.Sha256Hex(canonicalRequest.Bytes()))
 	stsSb.Build()
 }
 
 fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: String) -> SigV4Result ! String {
 	try ValidateAmzDate(req.amzDate)
 	let service = if req.service == "" { DEFAULT_SERVICE } else { req.service }
-	let dateStamp = req.amzDate.Slice(0, 8)
+	let dateStamp = req.amzDate[0..8]
 	let payloadHash = if req.payloadHash == "" { EMPTY_SHA256_HEX } else { req.payloadHash }
 	let method = AsciiToUpper(TrimSpaces(req.method))
 	if method == "" { return .Err("s3: HTTP method cannot be empty") }
@@ -527,8 +614,9 @@ fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: Stri
 	let credentialScope = dateStamp + "/" + req.region + "/" + service + "/aws4_request"
 	let stringToSign = BuildStringToSign(req.amzDate, credentialScope, canonicalRequest)
 
-	let signingKey = DeriveSigningKey(req.secretKey, dateStamp, req.region, service)
-	let signature = HmacSha256Hex(signingKey, stringToSign)
+	let signingKey = DeriveSigningKeyArray(req.secretKey, dateStamp, req.region, service)
+	let sigMac = HmacSha256Slices(signingKey.AsSlice(), stringToSign.Bytes())
+	let signature = encoding.HexEncode(sigMac.AsSlice())
 	let authHeader = SIGV4_ALGORITHM + " Credential=" + req.accessKey + "/" + credentialScope + ",SignedHeaders=" + signedHeaders + ",Signature=" + signature
 
 	hdrs.Set("Authorization", authHeader)
@@ -721,11 +809,11 @@ pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Requ
 	var defaultPort: I64 = HTTP_DEFAULT_PORT
 	if ep.StartsWith("https://") {
 		scheme = "https"
-		rest = ep.Slice(8, ep.Len())
+		rest = ep[8..ep.Len()]
 		defaultPort = HTTPS_DEFAULT_PORT
 	} else if ep.StartsWith("http://") {
 		scheme = "http"
-		rest = ep.Slice(7, ep.Len())
+		rest = ep[7..ep.Len()]
 		defaultPort = HTTP_DEFAULT_PORT
 	} else {
 		return .Err("s3: endpoint must start with http:// or https://")
@@ -740,40 +828,61 @@ pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Requ
 		}
 		i += 1
 	}
-	let authority = rest.Slice(0, slash)
+	let authority = rest[0..slash]
 	if authority.Len() == 0 { return .Err("s3: empty host in endpoint") }
 
 	// Optional endpoint base path (strip trailing slash)
-	var basePath = if slash < rest.Len() { rest.Slice(slash, rest.Len()) } else { "" }
+	var basePath = if slash < rest.Len() { rest[slash..rest.Len()] } else { "" }
 	for basePath.Len() > 0 && basePath.ByteAt(basePath.Len() - 1) == b'/' {
-		basePath = basePath.Slice(0, basePath.Len() - 1)
+		basePath = basePath[0..basePath.Len() - 1]
 	}
 
-	var colon: I64 = -1
-	var ci: I64 = 0
-	for ci < authority.Len() {
-		if authority.ByteAt(ci) == b':' {
-			colon = ci
-			break
-		}
-		ci += 1
-	}
-	let epHost = if colon >= 0 { authority.Slice(0, colon) } else { authority }
-	let port = if colon >= 0 {
-		match ParseI64Strict(authority.Slice(colon + 1, authority.Len())) {
-			.Some(p) => p
-			.None => return .Err("s3: invalid port in endpoint")
+	// Support IPv4/hostname `host[:port]` and bracketed IPv6 literals `[::1][:port]`.
+	var epHost = authority
+	var port = defaultPort
+	if authority.ByteAt(0) == b'[' {
+		let closeBracket = FindByteFrom(authority, b']', 0, authority.Len())
+		if closeBracket < 0 { return .Err("s3: unterminated IPv6 host in endpoint") }
+		if closeBracket == 1 { return .Err("s3: empty IPv6 host in endpoint") }
+		epHost = authority[0..closeBracket + 1]
+		if closeBracket + 1 < authority.Len() {
+			if authority.ByteAt(closeBracket + 1) != b':' {
+				return .Err("s3: invalid authority suffix after IPv6 host")
+			}
+			port = match ParseI64Strict(authority[closeBracket + 2..authority.Len()]) {
+				.Some(p) => p
+				.None => return .Err("s3: invalid port in endpoint")
+			}
 		}
 	} else {
-		defaultPort
+		var colon: I64 = -1
+		var ci: I64 = 0
+		for ci < authority.Len() {
+			if authority.ByteAt(ci) == b':' {
+				colon = ci
+				break
+			}
+			ci += 1
+		}
+		if colon >= 0 {
+			epHost = authority[0..colon]
+			port = match ParseI64Strict(authority[colon + 1..authority.Len()]) {
+				.Some(p) => p
+				.None => return .Err("s3: invalid port in endpoint")
+			}
+		}
 	}
+	if epHost.Len() == 0 { return .Err("s3: empty host in endpoint") }
 	if port <= 0 || port > MAX_TCP_PORT {
 		return .Err("s3: endpoint port out of range (1..65535)")
+	}
+	if authority.ByteAt(0) == b'[' && !cfg.pathStyle {
+		return .Err("s3: IPv6 literal endpoints require path-style addressing")
 	}
 
 	var cleanKey = key
 	for cleanKey.Len() > 0 && cleanKey.ByteAt(0) == b'/' {
-		cleanKey = cleanKey.Slice(1, cleanKey.Len())
+		cleanKey = cleanKey[1..cleanKey.Len()]
 	}
 
 	var targetHost = epHost
@@ -820,7 +929,7 @@ pub fun PresignUrlAt(cfg: S3Config, method: String, bucket: String, key: String,
 	}
 	let target = try ResolveRequestTarget(cfg, bucket, key)
 	let service = if cfg.service == "" { DEFAULT_SERVICE } else { cfg.service }
-	let dateStamp = amzDate.Slice(0, 8)
+	let dateStamp = amzDate[0..8]
 	let credScope = dateStamp + "/" + cfg.region + "/" + service + "/aws4_request"
 	let upperMethod = AsciiToUpper(TrimSpaces(method))
 
@@ -846,8 +955,9 @@ pub fun PresignUrlAt(cfg: S3Config, method: String, bucket: String, key: String,
 	let canonicalRequest = BuildCanonicalRequest(upperMethod, target.encodedPath, canonQuery, canonHeaders, signedHeaders, UNSIGNED_PAYLOAD)
 	let stringToSign = BuildStringToSign(amzDate, credScope, canonicalRequest)
 
-	let signingKey = DeriveSigningKey(cfg.secretKey, dateStamp, cfg.region, service)
-	let signature = HmacSha256Hex(signingKey, stringToSign)
+	let signingKey = DeriveSigningKeyArray(cfg.secretKey, dateStamp, cfg.region, service)
+	let sigMac = HmacSha256Slices(signingKey.AsSlice(), stringToSign.Bytes())
+	let signature = encoding.HexEncode(sigMac.AsSlice())
 
 	.Ok(target.baseUrl + "?" + canonQuery + "&X-Amz-Signature=" + signature)
 }
@@ -982,14 +1092,14 @@ pub fun XmlUnescape(s: String) -> String {
 
 	let sb = StringBuilder.New()
 	if firstAmp > 0 {
-		sb.Append(s.Slice(0, firstAmp))
+		sb.Append(s[0..firstAmp])
 	}
 	var i = firstAmp
 	for i < n {
 		if s.ByteAt(i) == b'&' {
 			let semi = FindSubstringFrom(s, ";", i + 1)
 			if semi > i + 1 && semi - i <= 12 {
-				let ent = s.Slice(i + 1, semi)
+				let ent = s[i + 1..semi]
 				if ent == "amp" {
 					sb.AppendByte(b'&')
 					i = semi + 1
@@ -1011,7 +1121,7 @@ pub fun XmlUnescape(s: String) -> String {
 					i = semi + 1
 					continue
 				} else if ent.Len() >= 2 && ent.ByteAt(0) == b'#' {
-					let parsed = if ent.ByteAt(1) == b'x' || ent.ByteAt(1) == b'X' { ParseHexI64(ent.Slice(2, ent.Len())) } else { ParseI64Strict(ent.Slice(1, ent.Len())) }
+					let parsed = if ent.ByteAt(1) == b'x' || ent.ByteAt(1) == b'X' { ParseHexI64(ent[2..ent.Len()]) } else { ParseI64Strict(ent[1..ent.Len()]) }
 					if let .Some(cp) = parsed {
 						AppendUtf8CodePoint(sb, cp)
 						i = semi + 1
@@ -1067,7 +1177,7 @@ fun NextXmlElement(xml: String, fromPos: I64, limit: I64) -> ?XmlElementSpan {
 		}
 		// Skip comments `<!--...-->` or declarations `<!...>`
 		if nextCh == b'!' {
-			if lt + 4 <= limit && xml.Slice(lt, lt + 4) == "<!--" {
+			if lt + 4 <= limit && xml[lt..lt + 4] == "<!--" {
 				let cEnd = FindSubstringFrom(xml, "-->", lt + 4)
 				if cEnd < 0 || cEnd + 3 > limit { return .None }
 				pos = cEnd + 3
@@ -1090,7 +1200,7 @@ fun NextXmlElement(xml: String, fromPos: I64, limit: I64) -> ?XmlElementSpan {
 			pos = lt + 1
 			continue
 		}
-		let name = xml.Slice(lt + 1, nameEnd)
+		let name = xml[lt + 1..nameEnd]
 		let gt = FindByteFrom(xml, b'>', nameEnd, limit)
 		if gt < 0 { return .None }
 
@@ -1113,7 +1223,7 @@ fun NextXmlElement(xml: String, fromPos: I64, limit: I64) -> ?XmlElementSpan {
 			if nextLt < 0 || nextLt + 1 >= limit { return .None }
 			let c1 = xml.ByteAt(nextLt + 1)
 			if c1 == b'!' {
-				if nextLt + 4 <= limit && xml.Slice(nextLt, nextLt + 4) == "<!--" {
+				if nextLt + 4 <= limit && xml[nextLt..nextLt + 4] == "<!--" {
 					let cEnd = FindSubstringFrom(xml, "-->", nextLt + 4)
 					if cEnd < 0 || cEnd + 3 > limit { return .None }
 					scan = cEnd + 3
@@ -1137,7 +1247,7 @@ fun NextXmlElement(xml: String, fromPos: I64, limit: I64) -> ?XmlElementSpan {
 				}
 				let closeGt = FindByteFrom(xml, b'>', closeNameEnd, limit)
 				if closeGt < 0 { return .None }
-				if closeNameEnd - (nextLt + 2) == name.Len() && xml.Slice(nextLt + 2, closeNameEnd) == name {
+				if closeNameEnd - (nextLt + 2) == name.Len() && xml[nextLt + 2..closeNameEnd] == name {
 					depth -= 1
 					if depth == 0 {
 						return .Some(XmlElementSpan{
@@ -1158,7 +1268,7 @@ fun NextXmlElement(xml: String, fromPos: I64, limit: I64) -> ?XmlElementSpan {
 			let openGt = FindByteFrom(xml, b'>', openNameEnd, limit)
 			if openGt < 0 { return .None }
 			let selfClosing = openGt > openNameEnd && xml.ByteAt(openGt - 1) == b'/'
-			if !selfClosing && openNameEnd - (nextLt + 1) == name.Len() && xml.Slice(nextLt + 1, openNameEnd) == name {
+			if !selfClosing && openNameEnd - (nextLt + 1) == name.Len() && xml[nextLt + 1..openNameEnd] == name {
 				depth += 1
 			}
 			scan = openGt + 1
@@ -1193,7 +1303,7 @@ fun ParseContentsElement(xml: String, start: I64, end: I64) -> ObjectInfo {
 	for pos < end {
 		match NextXmlElement(xml, pos, end) {
 			.Some(el) => {
-				let val = XmlUnescape(xml.Slice(el.innerStart, el.innerEnd))
+				let val = XmlUnescape(xml[el.innerStart..el.innerEnd])
 				if el.name == "Key" {
 					key = val
 				} else if el.name == "LastModified" {
@@ -1250,7 +1360,7 @@ pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! String {
 						match NextXmlElement(xml, cpPos, el.innerEnd) {
 							.Some(child) => {
 								if child.name == "Prefix" {
-									let p = XmlUnescape(xml.Slice(child.innerStart, child.innerEnd))
+									let p = XmlUnescape(xml[child.innerStart..child.innerEnd])
 									if p != "" {
 										commonPrefixes.Push(p)
 									}
@@ -1261,7 +1371,7 @@ pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! String {
 						}
 					}
 				} else {
-					let val = XmlUnescape(xml.Slice(el.innerStart, el.innerEnd))
+					let val = XmlUnescape(xml[el.innerStart..el.innerEnd])
 					if el.name == "Name" {
 						name = val
 					} else if el.name == "Prefix" {
@@ -1316,7 +1426,7 @@ pub fun ParseErrorXml(xml: String, statusCode: I64) -> S3Error ! String {
 	for pos < end {
 		match NextXmlElement(xml, pos, end) {
 			.Some(el) => {
-				let val = XmlUnescape(xml.Slice(el.innerStart, el.innerEnd))
+				let val = XmlUnescape(xml[el.innerStart..el.innerEnd])
 				if el.name == "Code" {
 					code = val
 				} else if el.name == "Message" {

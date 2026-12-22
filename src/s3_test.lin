@@ -192,6 +192,17 @@ fun TestHmacSha256HelperParity(t: ^testing.Test) {
 	// DeriveSigningKey must preserve the AWS SigV4 key derivation chain
 	let signingKey = DeriveSigningKey(AWS_TEST_SECRET_KEY, "20130524", "us-east-1", "s3")
 	t.Equal(BytesToHex(signingKey), "dbb893acc010964918f1fd433add87c70e8b0db6be30c1fbeafefa5ec6ba8378")
+
+	// Long secret key (AWS4+secret > 64 bytes) exercises the hashed key-block path and must match hmac parity
+	let longSecret = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	t.Assert(longSecret.Len() > 60, "expected long secret > 60 bytes")
+	let longKey = DeriveSigningKey(longSecret, "20130524", "us-east-1", "s3")
+	let refKSecret = hmac.StringToBytes("AWS4" + longSecret)
+	let refKDate = hmac.HmacSha256Bytes(refKSecret, hmac.StringToBytes("20130524"))
+	let refKRegion = hmac.HmacSha256Bytes(refKDate, hmac.StringToBytes("us-east-1"))
+	let refKService = hmac.HmacSha256Bytes(refKRegion, hmac.StringToBytes("s3"))
+	let refKey = hmac.HmacSha256Bytes(refKService, hmac.StringToBytes("aws4_request"))
+	t.Equal(BytesToHex(longKey), hmac.BytesToHex(refKey))
 	t.Equal(HmacSha256Hex(signingKey, """
 		AWS4-HMAC-SHA256
 		20130524T000000Z
@@ -335,6 +346,41 @@ fun TestEndpointRoutingPathStyleVsVirtualHosted(t: ^testing.Test) {
 	}
 	if let .Ok(_) = ResolveRequestTarget(S3Config.New("http://127.0.0.1:99999", "us-east-1", "a", "b"), "b", "k") {
 		t.Fail("expected port 99999 to fail")
+	}
+
+	// 5. Bracketed IPv6 endpoint (path-style, custom port) and default ports
+	let v6Cfg = S3Config.Minio("http://[::1]:9000", "ak", "sk")
+	let tV6 = match ResolveRequestTarget(v6Cfg, "photos", "2026/a b.txt") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("IPv6 endpoint failed: " + e)
+			return
+		}
+	}
+	t.Equal(tV6.scheme, "http")
+	t.Equal(tV6.host, "[::1]")
+	t.Equal(tV6.port, 9000)
+	t.Equal(tV6.hostHeader, "[::1]:9000")
+	t.Equal(tV6.baseUrl, "http://[::1]:9000/photos/2026/a%20b.txt")
+	if let .Ok(tV6Default) = ResolveRequestTarget(S3Config.Minio("https://[2001:db8::1]", "ak", "sk"), "bkt", "k") {
+		t.Equal(tV6Default.port, 443)
+		t.Equal(tV6Default.hostHeader, "[2001:db8::1]")
+		t.Equal(tV6Default.baseUrl, "https://[2001:db8::1]/bkt/k")
+	} else {
+		t.Fail("expected default-port IPv6 endpoint to resolve")
+	}
+	// Virtual-hosted style cannot prefix a bucket onto an IPv6 literal
+	if let .Ok(_) = ResolveRequestTarget(S3Config.New("https://[::1]:9000", "us-east-1", "ak", "sk"), "bkt", "k") {
+		t.Fail("expected IPv6 literal + virtual-hosted style to fail")
+	}
+	// Malformed IPv6 authorities rejected
+	let badV6Endpoints: List[String] = ["http://[::1", "http://[]:9000", "http://[::1]junk", "http://[::1]:bad"]
+	var bv: I64 = 0
+	for bv < badV6Endpoints.Len() {
+		if let .Ok(_) = ResolveRequestTarget(S3Config.Minio(badV6Endpoints[bv], "ak", "sk"), "bkt", "k") {
+			t.Fail("expected malformed IPv6 endpoint rejection: " + badV6Endpoints[bv])
+		}
+		bv += 1
 	}
 }
 
@@ -2170,6 +2216,65 @@ fun TestConcurrentKeepAlivePoolReuseStress(t: ^testing.Test) {
 	t.Equal(handled.Get(), totalRequests)
 }
 
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestIpv6LoopbackClientRequestAndHostHeader(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV6(), 0 as U16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("IPv6 listener failed: " + e.message)
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		match listener.Accept() {
+			.Ok(c) => {
+				var conn = c
+				conn.SetReadTimeout(time.Duration.FromMillis(3000))
+				match MockReadHttpRequest(conn) {
+					.Ok(req) => {
+						if !req.0.StartsWith("GET /bkt/v6.txt HTTP/1.1\r\n") {
+							conn.Close()
+							return -1
+						}
+						let expectedHost = "Host: [::1]:" + I64ToString(port)
+						if !req.0.Contains(expectedHost) {
+							conn.Close()
+							return -2
+						}
+						if !req.0.Contains("Authorization: AWS4-HMAC-SHA256 Credential=AK_V6/") {
+							conn.Close()
+							return -3
+						}
+						_ = SendAllTcp(conn, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nv6-ok")
+					}
+					.Err(_) => {
+						conn.Close()
+						return -4
+					}
+				}
+				conn.Close()
+				1
+			}
+			.Err(_) => 0
+		}
+	}
+	let cfg = S3Config.Minio("http://[::1]:" + I64ToString(port), "AK_V6", "SECRET_V6")
+	let client = S3Client.New(cfg).WithTimeoutMs(3000).WithKeepAlive(false)
+	match client.GetObjectBytes("bkt", "v6.txt") {
+		.Ok(out) => {
+			t.Equal(out.body.Len(), 5)
+			t.Equal(BytesToString(out.body), "v6-ok")
+		}
+		.Err(e) => t.Fail("IPv6 loopback GetObjectBytes failed: " + e)
+	}
+	client.Close()
+	let srvRes = srvTask.Join()
+	listener.Close()
+	t.Equal(srvRes, 1 as I64)
+}
+
 @Bench
 fun BenchS3LargeObjectChunkedDecode1MB(b: ^testing.Bench) {
 	// 16 x 64 KiB chunks = 1 MiB chunked HTTP body.
@@ -2254,4 +2359,55 @@ fun BenchS3LargeObjectPayloadHash1MB(b: ^testing.Bench) {
 	}
 	b.SetBytes(data.Len())
 	b.Iter(() => { b.Keep(Sha256HexBytes(data).Len()) })
+}
+
+@Bench
+fun BenchS3PresignGetUrl(b: ^testing.Bench) {
+	let cfg = S3Config.Aws("us-east-1", AWS_TEST_ACCESS_KEY, AWS_TEST_SECRET_KEY)
+	b.Iter(() => {
+		match PresignGetAt(cfg, "examplebucket", "logs/2026/04/app.log", 3600, AWS_TEST_DATE) {
+			.Ok(u) => b.Keep(u.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchS3UriEncodeAndQueryCanonical(b: ^testing.Bench) {
+	let q: List[QueryParam] = [QueryParam.New("prefix", "logs/2026/"), QueryParam.New("list-type", "2"), QueryParam.New("max-keys", "1000"), QueryParam.New("continuation-token", "tok+abc/def==")]
+	b.Iter(() => {
+		let e1 = UriEncode("/logs/2026/my file+name.txt", false)
+		let e2 = UriEncode("a/b c+d~e_f-g.h/$100%", true)
+		let cq = CanonicalQueryString(q)
+		b.Keep(e1.Len() + e2.Len() + cq.Len())
+	})
+}
+
+@Bench
+fun BenchS3ResolveTargetAndCanonicalUri(b: ^testing.Bench) {
+	let cfg = S3Config.Minio("http://127.0.0.1:9000", "ak", "sk")
+	b.Iter(() => {
+		match ResolveRequestTarget(cfg, "photos", "folder/2026/hello world+1.txt") {
+			.Ok(t) => {
+				let c = CanonicalUri(t.rawPath)
+				b.Keep(t.baseUrl.Len() + c.Len())
+			}
+			.Err(_) => {}
+		}
+	})
+}
+
+@When(BuildTarget.HAS_NET)
+@Bench
+fun BenchS3PlainRequestWireHeadBuild(b: ^testing.Bench) {
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Host", "examplebucket.s3.amazonaws.com")
+	hdrs.Set("X-Amz-Date", AWS_TEST_DATE)
+	hdrs.Set("X-Amz-Content-Sha256", EMPTY_SHA256_HEX)
+	hdrs.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+	hdrs.Set("Content-Type", "application/octet-stream")
+	b.Iter(() => {
+		let head = BuildPlainHttpHeadWire("PUT", "/photos/2026/hello%20world.txt?list-type=2", hdrs, 131072, true)
+		b.Keep(head.Len())
+	})
 }

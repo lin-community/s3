@@ -5,28 +5,27 @@
 @file:When(BuildTarget.HAS_NET)
 
 import std.http
+import std.io
 import std.net
 import std.time
 import tls
 
+/// Default socket read/write timeout in milliseconds.
 const DEFAULT_TIMEOUT_MS: I64 = 15000
+/// Socket receive chunk size in bytes (16 KiB).
 const HTTP_RECV_CHUNK_SIZE: I64 = 16384
+/// Maximum idle keep-alive connections cached per `S3Client`.
 const MAX_IDLE_CONNS: I64 = 4
 const MAX_RESPONSE_HEADER_BYTES: I64 = 65536
 const MAX_RESPONSE_BODY_BYTES: I64 = 67108864
 const MAX_CHUNK_SIZE_LINE_BYTES: I64 = 8192
-
-/// Default socket read/write timeout in milliseconds.
-
-/// Socket receive chunk size in bytes (16 KiB).
-
-/// Maximum idle keep-alive connections cached per `S3Client`.
 
 /// Returns the current UTC wall-clock timestamp formatted for AWS SigV4 (`YYYYMMDDTHHMMSSZ`).
 pub fun NowAmzDate() -> String {
 	FormatAmzDate(time.SystemTime.Now().UnixSeconds())
 }
 
+/// Output returned by `S3Client.GetObject` (UTF-8 / string body).
 pub struct GetObjectOutput {
 	pub body: String
 	pub contentType: String
@@ -36,6 +35,7 @@ pub struct GetObjectOutput {
 	pub headers: Map[String, String]
 }
 
+/// Output returned by `S3Client.GetObjectBytes` (lossless raw binary `List[U8]` body).
 pub struct GetObjectBytesOutput {
 	pub body: List[U8]
 	pub contentType: String
@@ -45,11 +45,13 @@ pub struct GetObjectBytesOutput {
 	pub headers: Map[String, String]
 }
 
+/// Output returned by `S3Client.PutObject` and `S3Client.PutObjectBytes`.
 pub struct PutObjectOutput {
 	pub etag: String
 	pub headers: Map[String, String]
 }
 
+/// Output returned by `S3Client.HeadObject`.
 pub struct HeadObjectOutput {
 	pub contentType: String
 	pub etag: String
@@ -58,6 +60,7 @@ pub struct HeadObjectOutput {
 	pub headers: Map[String, String]
 }
 
+/// Low-level HTTP response preserving raw binary body bytes and pre-normalized lowercase headers.
 struct RawHttpResponse {
 	status: I64
 	statusText: String
@@ -73,16 +76,6 @@ struct PooledTcpConn {
 	conn: net.TcpStream
 	leftover: List[U8]
 }
-
-/// Output returned by `S3Client.GetObject` (UTF-8 / string body).
-
-/// Output returned by `S3Client.GetObjectBytes` (lossless raw binary `List[U8]` body).
-
-/// Output returned by `S3Client.PutObject` and `S3Client.PutObjectBytes`.
-
-/// Output returned by `S3Client.HeadObject`.
-
-/// Low-level HTTP response preserving raw binary body bytes and pre-normalized lowercase headers.
 
 fun LowercaseHeaders(headers: Map[String, String]) -> Map[String, String] {
 	let out: Map[String, String] = [:]
@@ -108,32 +101,20 @@ fun GetHeaderCI(headers: Map[String, String], lowerName: String) -> String {
 }
 
 fun AppendStringBytes(dst: List[U8], s: String) {
-	let n = s.Len()
-	var i: I64 = 0
-	for i < n {
-		dst.Push(s.ByteAt(i))
-		i += 1
-	}
+	dst.AppendSlice(s.Bytes())
 }
 
 fun SliceBytesToList(src: List[U8], start: I64, end: I64) -> List[U8] {
-	let out: List[U8] = []
-	var i = start
-	for i < end {
-		out.Push(src[i])
-		i += 1
-	}
+	let n = end - start
+	if n <= 0 { return [] }
+	let out = List[U8].WithCapacity(n)
+	out.AppendSlice(src.AsSlice()[start..end])
 	out
 }
 
 fun SliceBytesToString(src: List[U8], start: I64, end: I64) -> String {
-	let sb = StringBuilder.New()
-	var i = start
-	for i < end {
-		sb.AppendByte(src[i])
-		i += 1
-	}
-	sb.Build()
+	if end <= start { return "" }
+	String.FromBytes(src.AsSlice()[start..end])
 }
 
 fun FindCrlfCrlfBytes(buf: List[U8], fromPos: I64) -> I64 {
@@ -172,7 +153,7 @@ fun DecodeChunkedBodyBytes(raw: List[U8], startPos: I64) -> List[U8] ! String {
 		var sizeHex = SliceBytesToString(raw, pos, crlf)
 		let semi = FindSubstringFrom(sizeHex, ";", 0)
 		if semi >= 0 {
-			sizeHex = sizeHex.Slice(0, semi)
+			sizeHex = sizeHex[0..semi]
 		}
 		let chunkSize = match ParseHexI64(TrimSpaces(sizeHex)) {
 			.Some(sz) => sz
@@ -181,11 +162,7 @@ fun DecodeChunkedBodyBytes(raw: List[U8], startPos: I64) -> List[U8] ! String {
 		pos = crlf + 2
 		if chunkSize == 0 { break }
 		if pos + chunkSize > n { return .Err("s3: truncated chunk payload") }
-		var ci: I64 = 0
-		for ci < chunkSize {
-			out.Push(raw[pos + ci])
-			ci += 1
-		}
+		out.AppendSlice(raw.AsSlice()[pos..pos + chunkSize])
 		pos += chunkSize
 		if pos + 2 <= n && raw[pos] == b'\r' && raw[pos + 1] == b'\n' {
 			pos += 2
@@ -204,16 +181,15 @@ struct SendAttempt {
 	err: String
 }
 
-/// Writes all of `data` to `conn`, recording how many bytes reached the socket before any error.
-/// This is the single shared send-all loop used by both string and raw-byte paths.
-fun TrySendAllTcp(conn: net.TcpStream, data: String) -> SendAttempt {
+/// Writes all bytes of `data` to `conn`, recording how many bytes reached the socket before any error.
+/// This is the single shared zero-copy send-all loop used by string, raw-byte, and slice paths.
+fun TrySendAllTcpSlice(conn: net.TcpStream, data: Slice[U8]) -> SendAttempt {
 	var c = conn
-	let bytes = data.Bytes()
-	let total = bytes.Len()
+	let total = data.Len()
 	if total == 0 { return SendAttempt{ sent: 0; err: "" } }
 	var offset: I64 = 0
 	for offset < total {
-		match c.Write(bytes[offset..total]) {
+		match c.Write(data[offset..total]) {
 			.Ok(sent) => {
 				if sent <= 0 {
 					return SendAttempt{ sent: offset; err: "s3: tcp connection closed during send" }
@@ -228,29 +204,23 @@ fun TrySendAllTcp(conn: net.TcpStream, data: String) -> SendAttempt {
 	SendAttempt{ sent: offset; err: "" }
 }
 
-/// Attempts to write all raw bytes in bounded chunks, recording how many bytes reached the socket before any error.
-fun TrySendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> SendAttempt {
-	let total = data.Len()
-	if total == 0 { return SendAttempt{ sent: 0; err: "" } }
-	let maxChunk: I64 = 65536
-	var offset: I64 = 0
-	for offset < total {
-		let end = if offset + maxChunk < total { offset + maxChunk } else { total }
-		let piece = SliceBytesToString(data, offset, end)
-		let attempt = TrySendAllTcp(conn, piece)
-		if attempt.err != "" {
-			return SendAttempt{ sent: offset + attempt.sent; err: attempt.err }
-		}
-		offset = end
-	}
-	SendAttempt{ sent: total; err: "" }
+/// Attempts to write all of `data` to `conn`, recording how many bytes reached the socket before any error.
+fun TrySendAllTcp(conn: net.TcpStream, data: String) -> SendAttempt {
+	TrySendAllTcpSlice(conn, data.Bytes())
 }
 
-/// Writes all of `data` to `conn` or returns the underlying socket error.
+/// Attempts to write all raw bytes directly as a `Slice[U8]` with zero String glue copies.
+fun TrySendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> SendAttempt {
+	TrySendAllTcpSlice(conn, data.AsSlice())
+}
+
+/// Writes all of `data` to `conn` via `io.WriteAll` or returns the underlying socket error.
 fun SendAllTcp(conn: net.TcpStream, data: String) -> Unit ! String {
-	let attempt = TrySendAllTcp(conn, data)
-	if attempt.err != "" { return .Err(attempt.err) }
-	.Ok(.())
+	var c = conn
+	match io.WriteAll[net.TcpStream](var c, data.Bytes()) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(e.ToString())
+	}
 }
 
 /// Returns true when a request may be transparently retried after bytes reached a reused socket.
@@ -259,11 +229,51 @@ fun SafeToRetryAfterReuse(method: String) -> Bool {
 	method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE"
 }
 
-/// Writes all raw bytes in bounded chunks or returns the underlying socket error.
+/// Writes all raw bytes via `io.WriteAll` over a zero-copy slice view or returns the underlying socket error.
 fun SendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> Unit ! String {
-	let attempt = TrySendAllTcpBytes(conn, data)
-	if attempt.err != "" { return .Err(attempt.err) }
-	.Ok(.())
+	var c = conn
+	match io.WriteAll[net.TcpStream](var c, data.AsSlice()) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(e.ToString())
+	}
+}
+
+/// Builds the CRLF-terminated HTTP/1.1 request head for a signed plain-`http://` request.
+///
+/// Headers are emitted in deterministic lexicographic order with `Content-Length` added
+/// when a body (or `PUT`/`POST`) requires it.
+fun BuildPlainHttpHeadWire(upperMethod: String, reqTarget: String, headers: Map[String, String], bodyLen: I64, keepAlive: Bool) -> String {
+	let headWire = StringBuilder.New()
+	headWire.Append(upperMethod)
+	headWire.AppendByte(b' ')
+	headWire.Append(reqTarget)
+	headWire.Append(" HTTP/1.1\r\n")
+
+	let hdrKeys = SortStrings(headers.Keys())
+	var hasContentLength = false
+	var i: I64 = 0
+	for i < hdrKeys.Len() {
+		let k = hdrKeys[i]
+		if AsciiToLower(k) == "content-length" {
+			hasContentLength = true
+		}
+		headWire.Append(k)
+		headWire.Append(": ")
+		headWire.Append(headers.GetOr(k, ""))
+		headWire.Append("\r\n")
+		i += 1
+	}
+	if !hasContentLength && (bodyLen > 0 || upperMethod == "PUT" || upperMethod == "POST") {
+		headWire.Append("Content-Length: ")
+		headWire.AppendI64(bodyLen)
+		headWire.Append("\r\n")
+	}
+	if keepAlive {
+		headWire.Append("Connection: keep-alive\r\n\r\n")
+	} else {
+		headWire.Append("Connection: close\r\n\r\n")
+	}
+	headWire.Build()
 }
 
 const I64_MAX_VALUE: I64 = 9223372036854775807
@@ -307,18 +317,18 @@ fun ValidateResponseContentLength(headStr: String) -> I64 ! String {
 		if trimEnd > pos && headStr.ByteAt(trimEnd - 1) == b'\r' {
 			trimEnd -= 1
 		}
-		let line = headStr.Slice(pos, trimEnd)
+		let line = headStr[pos..trimEnd]
 		pos = if lineEnd < n { lineEnd + 1 } else { n }
 		let colon = FindSubstringFrom(line, ":", 0)
 		if colon > 0 {
-			let name = AsciiToLower(TrimSpaces(line.Slice(0, colon)))
+			let name = AsciiToLower(TrimSpaces(line[0..colon]))
 			if name == "content-length" {
-				let rawValue = TrimSpaces(line.Slice(colon + 1, line.Len()))
+				let rawValue = TrimSpaces(line[colon + 1..line.Len()])
 				var partStart: I64 = 0
 				for {
 					let comma = FindSubstringFrom(rawValue, ",", partStart)
 					let partEnd = if comma >= 0 { comma } else { rawValue.Len() }
-					let part = TrimSpaces(rawValue.Slice(partStart, partEnd))
+					let part = TrimSpaces(rawValue[partStart..partEnd])
 					if part.Len() > 0 && part.ByteAt(0) == b'-' {
 						return .Err("s3: negative Content-Length in response: \"" + rawValue + "\"")
 					}
@@ -356,7 +366,7 @@ fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String
 	if statusEnd > 0 && headStr.ByteAt(statusEnd - 1) == b'\r' {
 		statusEnd -= 1
 	}
-	let statusLine = headStr.Slice(0, statusEnd)
+	let statusLine = headStr[0..statusEnd]
 	if statusLine.Len() < 12 || !statusLine.StartsWith("HTTP/1.") {
 		return .Err("s3: invalid HTTP status line")
 	}
@@ -377,7 +387,7 @@ fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String
 	var statusText = ""
 	if statusLine.Len() > 12 {
 		if statusLine.ByteAt(12) != b' ' { return .Err("s3: invalid HTTP status line") }
-		statusText = statusLine.Slice(13, statusLine.Len())
+		statusText = statusLine[13..statusLine.Len()]
 	}
 	if pos < n {
 		pos += 1
@@ -393,13 +403,13 @@ fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String
 		if trimEnd > pos && headStr.ByteAt(trimEnd - 1) == b'\r' {
 			trimEnd -= 1
 		}
-		let line = headStr.Slice(pos, trimEnd)
+		let line = headStr[pos..trimEnd]
 		pos = if lineEnd < n { lineEnd + 1 } else { n }
 		if line.Len() == 0 { continue }
 		let colon = FindSubstringFrom(line, ":", 0)
 		if colon <= 0 { return .Err("s3: malformed HTTP response header") }
-		let name = TrimSpaces(line.Slice(0, colon))
-		let val = TrimSpaces(line.Slice(colon + 1, line.Len()))
+		let name = TrimSpaces(line[0..colon])
+		let val = TrimSpaces(line[colon + 1..line.Len()])
 		headers.Set(name, val)
 		lower.Set(AsciiToLower(name), val)
 	}
@@ -411,10 +421,8 @@ fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String
 fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: Bool, timeoutMs: I64) -> struct(RawHttpResponse, List[U8]) ! String {
 	conn.SetReadTimeout(time.Duration.FromMillis(if timeoutMs > 0 { timeoutMs } else { DEFAULT_TIMEOUT_MS }))
 	let buf: List[U8] = []
-	var initIdx: I64 = 0
-	for initIdx < initialBuf.Len() {
-		buf.Push(initialBuf[initIdx])
-		initIdx += 1
+	if initialBuf.Len() > 0 {
+		buf.AppendSlice(initialBuf.AsSlice())
 	}
 
 	var headerParsed = false
@@ -505,7 +513,7 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 						var sizeHex = SliceBytesToString(buf, chunkCursor, crlf)
 						let semi = FindSubstringFrom(sizeHex, ";", 0)
 						if semi >= 0 {
-							sizeHex = sizeHex.Slice(0, semi)
+							sizeHex = sizeHex[0..semi]
 						}
 						let sz = match ParseHexI64(TrimSpaces(sizeHex)) {
 							.Some(v) => v
@@ -527,11 +535,7 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 						if chunkRemain > 0 {
 							if avail <= 0 { break }
 							let take = if avail < chunkRemain { avail } else { chunkRemain }
-							var k: I64 = 0
-							for k < take {
-								chunkOut.Push(buf[chunkCursor + k])
-								k += 1
-							}
+							chunkOut.AppendSlice(buf.AsSlice()[chunkCursor..chunkCursor + take])
 							chunkCursor += take
 							chunkRemain -= take
 						}
@@ -926,37 +930,7 @@ def S3Client {
 			return SendHttpsTlsRaw(self.config, upperMethod, fullUrl, signed.headers, tlsBody, self.timeoutMs)
 		}
 
-		let headWire = StringBuilder.New()
-		headWire.Append(upperMethod)
-		headWire.AppendByte(b' ')
-		headWire.Append(reqTarget)
-		headWire.Append(" HTTP/1.1\r\n")
-
-		let hdrKeys = SortStrings(signed.headers.Keys())
-		var hasContentLength = false
-		i = 0
-		for i < hdrKeys.Len() {
-			let k = hdrKeys[i]
-			if AsciiToLower(k) == "content-length" {
-				hasContentLength = true
-			}
-			headWire.Append(k)
-			headWire.Append(": ")
-			headWire.Append(signed.headers.GetOr(k, ""))
-			headWire.Append("\r\n")
-			i += 1
-		}
-		if !hasContentLength && (bodyLen > 0 || upperMethod == "PUT" || upperMethod == "POST") {
-			headWire.Append("Content-Length: ")
-			headWire.AppendI64(bodyLen)
-			headWire.Append("\r\n")
-		}
-		if self.keepAlive {
-			headWire.Append("Connection: keep-alive\r\n\r\n")
-		} else {
-			headWire.Append("Connection: close\r\n\r\n")
-		}
-		let headStr = headWire.Build()
+		let headStr = BuildPlainHttpHeadWire(upperMethod, reqTarget, signed.headers, bodyLen, self.keepAlive)
 
 		// Attempt keep-alive reuse once; fall back to a fresh TCP connection only when it is
 		// safe to replay the request (zero bytes sent, or read-only idempotent methods).
@@ -1003,16 +977,18 @@ def S3Client {
 			}
 		}
 
+		let effectiveTimeout = time.Duration.FromMillis(if self.timeoutMs > 0 { self.timeoutMs } else { DEFAULT_TIMEOUT_MS })
 		let ips = match net.Resolve(target.host) {
 			.Ok(addrs) => addrs
 			.Err(e) => return .Err(e.message)
 		}
 		if ips.Len() == 0 { return .Err("s3: failed to resolve host: " + target.host) }
-		var conn = match net.TcpStream.Connect(net.SocketAddr.New(ips[0], target.port as U16)) {
+		let remoteAddr = net.SocketAddr.New(ips[0], target.port as U16)
+		var conn = match net.TcpStream.ConnectWith(remoteAddr, net.ConnectOptions{ timeout: effectiveTimeout; noDelay: true }) {
 			.Ok(c) => c
 			.Err(e) => return .Err(e.message)
 		}
-		conn.SetWriteTimeout(time.Duration.FromMillis(if self.timeoutMs > 0 { self.timeoutMs } else { DEFAULT_TIMEOUT_MS }))
+		conn.SetWriteTimeout(effectiveTimeout)
 
 		if let .Err(e) = SendAllTcp(conn, headStr) {
 			conn.Close()
