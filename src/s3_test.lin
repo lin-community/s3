@@ -570,7 +570,7 @@ fun TestS3ClientLoopbackMockServer(t: ^testing.Test) {
 		0
 	}
 
-	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AKIA_LOCAL", "SECRET_LOCAL")
+	let cfg = S3Config.Minio("http://127.0.0.1:" + port.ToString(), "AKIA_LOCAL", "SECRET_LOCAL")
 	let client = S3Client.New(cfg)
 
 	// 1. CreateBucket
@@ -764,7 +764,7 @@ fun TestS3BinaryObjectRoundtripAndKeepAliveReuse(t: ^testing.Test) {
 				let respHead = "HTTP/1.1 200 OK\r\nETag: \"bin-etag-1\"\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
 				_ = SendAllTcp(conn, respHead)
 			} else if parsedReq.1 == "/bin/blob.dat" {
-				let respHead = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"bin-etag-1\"\r\nContent-Length: " + I64ToString(stored.Len()) + "\r\nConnection: keep-alive\r\n\r\n"
+				let respHead = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"bin-etag-1\"\r\nContent-Length: " + stored.Len().ToString() + "\r\nConnection: keep-alive\r\n\r\n"
 				_ = SendAllTcp(conn, respHead)
 				_ = SendAllTcpBytes(conn, stored)
 			} else {
@@ -802,7 +802,7 @@ fun TestS3BinaryObjectRoundtripAndKeepAliveReuse(t: ^testing.Test) {
 		acceptCount
 	}
 
-	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AKIA_BIN", "SECRET_BIN")
+	let cfg = S3Config.Minio("http://127.0.0.1:" + port.ToString(), "AKIA_BIN", "SECRET_BIN")
 	let client = S3Client.New(cfg).WithTimeoutMs(5000).WithKeepAlive(true)
 
 	// 1. PUT binary bytes
@@ -963,7 +963,7 @@ fun TestLoopbackTlsHttpsEndToEndWithCustomCa(t: ^testing.Test) {
 			s1.Close()
 			return false
 		}
-		if !req1.0.Contains("Host: localhost:" + I64ToString(port)) {
+		if !req1.0.Contains("Host: localhost:" + port.ToString()) {
 			s1.Close()
 			return false
 		}
@@ -1002,7 +1002,7 @@ fun TestLoopbackTlsHttpsEndToEndWithCustomCa(t: ^testing.Test) {
 			s2.Close()
 			return false
 		}
-		let resp2Head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"tls-etag-1\"\r\nContent-Length: " + I64ToString(sendBytes.Len()) + "\r\nConnection: close\r\n\r\n"
+		let resp2Head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"tls-etag-1\"\r\nContent-Length: " + sendBytes.Len().ToString() + "\r\nConnection: close\r\n\r\n"
 		if let .Err(_) = s2.WriteString(resp2Head) {
 			s2.Close()
 			return false
@@ -1033,7 +1033,7 @@ fun TestLoopbackTlsHttpsEndToEndWithCustomCa(t: ^testing.Test) {
 			s3.Close()
 			return false
 		}
-		let resp3 = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"tls-etag-1\"\r\nContent-Length: " + I64ToString(sendBytes.Len()) + "\r\nLast-Modified: Wed, 01 Apr 2026 00:00:00 GMT\r\nConnection: close\r\n\r\n"
+		let resp3 = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"tls-etag-1\"\r\nContent-Length: " + sendBytes.Len().ToString() + "\r\nLast-Modified: Wed, 01 Apr 2026 00:00:00 GMT\r\nConnection: close\r\n\r\n"
 		if let .Err(_) = s3.WriteString(resp3) {
 			s3.Close()
 			return false
@@ -1042,7 +1042,7 @@ fun TestLoopbackTlsHttpsEndToEndWithCustomCa(t: ^testing.Test) {
 		true
 	}
 
-	let cfg = S3Config.New("https://localhost:" + I64ToString(port), "us-east-1", "AK_TLS", "SK_TLS").WithPathStyle(true)
+	let cfg = S3Config.New("https://localhost:" + port.ToString(), "us-east-1", "AK_TLS", "SK_TLS").WithPathStyle(true)
 	let client = S3Client.New(cfg).WithRootCaPem(certPem).WithTimeoutMs(5000)
 
 	match client.PutObjectBytes("bkt", "obj.bin", sendBytes, "application/octet-stream") {
@@ -1119,7 +1119,7 @@ fun TestLoopbackTlsHttpsRejectsUntrustedCertificate(t: ^testing.Test) {
 		}
 	}
 
-	let cfg = S3Config.New("https://localhost:" + I64ToString(port), "us-east-1", "AK_NO_CA", "SK_NO_CA").WithPathStyle(true)
+	let cfg = S3Config.New("https://localhost:" + port.ToString(), "us-east-1", "AK_NO_CA", "SK_NO_CA").WithPathStyle(true)
 	let client = S3Client.New(cfg).WithTimeoutMs(3000)
 	match client.GetObjectBytes("bkt", "obj.bin") {
 		.Ok(_) => t.Fail("expected untrusted TLS certificate to be rejected")
@@ -1181,18 +1181,18 @@ fun TestBucketNameValidationRejectsInjectionAndInvalidNames(t: ^testing.Test) {
 	for bi < invalid.Len() {
 		let bad = invalid[bi]
 		match ValidateBucketName(bad) {
-			.Ok(_) => t.Fail("expected invalid bucket rejection at index " + I64ToString(bi))
+			.Ok(_) => t.Fail("expected invalid bucket rejection at index " + bi.ToString())
 			.Err(e) => {
 				t.Assert(e.Contains("InvalidInput"), "expected InvalidInput bucket error, got: " + e)
 				t.Assert(e.Contains("bucket"), "expected bucket error context, got: " + e)
 			}
 		}
 		match ResolveRequestTarget(cfg, bad, "obj") {
-			.Ok(_) => t.Fail("ResolveRequestTarget accepted invalid bucket at index " + I64ToString(bi))
+			.Ok(_) => t.Fail("ResolveRequestTarget accepted invalid bucket at index " + bi.ToString())
 			.Err(e) => t.Assert(e.Contains("InvalidInput"), "expected InvalidInput from ResolveRequestTarget, got: " + e)
 		}
 		match PresignGetAt(cfg, bad, "obj", 60, AWS_TEST_DATE) {
-			.Ok(_) => t.Fail("PresignGetAt accepted invalid bucket at index " + I64ToString(bi))
+			.Ok(_) => t.Fail("PresignGetAt accepted invalid bucket at index " + bi.ToString())
 			.Err(e) => t.Assert(e.Contains("InvalidInput"), "expected InvalidInput from PresignGetAt, got: " + e)
 		}
 		bi += 1
@@ -1249,7 +1249,7 @@ fun TestRequestHeaderValidationRejectsCrlfAndNul(t: ^testing.Test) {
 		let h: Map[String, String] = [:]
 		h.Set(badNames[ni], "value")
 		match ValidateRequestHeaders(h) {
-			.Ok(_) => t.Fail("expected invalid header name rejection at index " + I64ToString(ni))
+			.Ok(_) => t.Fail("expected invalid header name rejection at index " + ni.ToString())
 			.Err(e) => {
 				t.Assert(e.Contains("InvalidInput"), "expected InvalidInput header name error, got: " + e)
 				t.Assert(e.Contains("header"), "expected header context, got: " + e)
@@ -1264,7 +1264,7 @@ fun TestRequestHeaderValidationRejectsCrlfAndNul(t: ^testing.Test) {
 		let h: Map[String, String] = [:]
 		h.Set("X-Custom", badValues[vi])
 		match ValidateRequestHeaders(h) {
-			.Ok(_) => t.Fail("expected invalid header value rejection at index " + I64ToString(vi))
+			.Ok(_) => t.Fail("expected invalid header value rejection at index " + vi.ToString())
 			.Err(e) => {
 				t.Assert(e.Contains("InvalidInput"), "expected InvalidInput header value error, got: " + e)
 				t.Assert(e.Contains("header"), "expected header context, got: " + e)
@@ -1328,7 +1328,7 @@ fun TestHttpMethodValidationRejectsInvalidAndAcceptsCustom(t: ^testing.Test) {
 	for bi < badMethods.Len() {
 		let bad = badMethods[bi]
 		match client.DoSignedRequest(bad, "bkt", "obj", emptyQ, emptyH, "") {
-			.Ok(_) => t.Fail("expected invalid HTTP method rejection at index " + I64ToString(bi))
+			.Ok(_) => t.Fail("expected invalid HTTP method rejection at index " + bi.ToString())
 			.Err(e) => {
 				t.Assert(e.Contains("InvalidInput"), "expected InvalidInput method error, got: " + e)
 				t.Assert(e.Contains("method"), "expected method context, got: " + e)
@@ -1336,7 +1336,7 @@ fun TestHttpMethodValidationRejectsInvalidAndAcceptsCustom(t: ^testing.Test) {
 			}
 		}
 		match client.DoSignedRequestRaw(bad, "bkt", "obj", emptyQ, emptyH, emptyB, .Some("")) {
-			.Ok(_) => t.Fail("expected raw invalid HTTP method rejection at index " + I64ToString(bi))
+			.Ok(_) => t.Fail("expected raw invalid HTTP method rejection at index " + bi.ToString())
 			.Err(e) => {
 				t.Assert(e.Contains("InvalidInput"), "expected raw InvalidInput method error, got: " + e)
 				t.Assert(e.Contains("method"), "expected raw method context, got: " + e)
@@ -1384,7 +1384,7 @@ fun TestHttpMethodValidationRejectsInvalidAndAcceptsCustom(t: ^testing.Test) {
 		}
 		expectedMethods.Len()
 	}
-	let liveClient = S3Client.New(S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AK_METHOD", "SECRET_METHOD")).WithTimeoutMs(2000).WithKeepAlive(false)
+	let liveClient = S3Client.New(S3Config.Minio("http://127.0.0.1:" + port.ToString(), "AK_METHOD", "SECRET_METHOD")).WithTimeoutMs(2000).WithKeepAlive(false)
 	var mi: I64 = 0
 	for mi < validMethods.Len() {
 		let m = validMethods[mi]
@@ -1462,12 +1462,12 @@ fun TestPlainHttpResponseBoundsRejectOversizedHeaderAndBody(t: ^testing.Test) {
 		}
 		total
 	}
-	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AK_BOUNDS", "SECRET_BOUNDS")
+	let cfg = S3Config.Minio("http://127.0.0.1:" + port.ToString(), "AK_BOUNDS", "SECRET_BOUNDS")
 	let client = S3Client.New(cfg).WithTimeoutMs(2000).WithKeepAlive(false)
 	var ri: I64 = 0
 	for ri < 4 {
-		match client.GetObjectBytes("bkt", "bounds-" + I64ToString(ri)) {
-			.Ok(_) => t.Fail("expected oversized HTTP response rejection at index " + I64ToString(ri))
+		match client.GetObjectBytes("bkt", "bounds-" + ri.ToString()) {
+			.Ok(_) => t.Fail("expected oversized HTTP response rejection at index " + ri.ToString())
 			.Err(e) => {
 				if ri < 2 {
 					t.Assert(e.Contains("64 KiB") && e.Contains("header"), "expected 64 KiB header error, got: " + e)
@@ -1547,7 +1547,7 @@ fun TestS3TruncatedResponsesReturnError(t: ^testing.Test) {
 		}
 		2
 	}
-	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AK_TRUNC", "SECRET_TRUNC")
+	let cfg = S3Config.Minio("http://127.0.0.1:" + port.ToString(), "AK_TRUNC", "SECRET_TRUNC")
 	let client = S3Client.New(cfg).WithTimeoutMs(2000).WithKeepAlive(false)
 
 	match client.GetObjectBytes("bkt", "short.bin") {
@@ -1732,13 +1732,13 @@ fun TestInvalidContentLengthResponsesRejected(t: ^testing.Test) {
 		total
 	}
 
-	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AK_CL", "SECRET_CL")
+	let cfg = S3Config.Minio("http://127.0.0.1:" + port.ToString(), "AK_CL", "SECRET_CL")
 	let client = S3Client.New(cfg).WithTimeoutMs(2000).WithKeepAlive(false)
 
 	var bi: I64 = 0
 	for bi < badResponses.Len() {
 		let label = badResponses[bi]
-		match client.GetObjectBytes("bkt", "bad-" + I64ToString(bi)) {
+		match client.GetObjectBytes("bkt", "bad-" + bi.ToString()) {
 			.Ok(_) => t.Fail("expected invalid Content-Length response to fail: " + label)
 			.Err(e) => {
 				t.Assert(e.Contains("Content-Length"), "expected explicit Content-Length error, got: " + e)
@@ -1754,7 +1754,7 @@ fun TestInvalidContentLengthResponsesRejected(t: ^testing.Test) {
 	}
 	var gi: I64 = 0
 	for gi < goodResponses.Len() {
-		match client.GetObjectBytes("bkt", "good-" + I64ToString(gi)) {
+		match client.GetObjectBytes("bkt", "good-" + gi.ToString()) {
 			.Ok(out) => t.Equal(BytesToString(out.body), "hello")
 			.Err(e) => t.Fail("expected valid Content-Length response to succeed, got: " + e)
 		}
@@ -1829,14 +1829,14 @@ fun VerifyReusedConnNonIdempotentNoReplay(t: ^testing.Test, method: String) -> B
 		replaySeen
 	}
 
-	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port as I64), "AK_REUSE", "SECRET_REUSE")
+	let cfg = S3Config.Minio("http://127.0.0.1:" + (port as I64).ToString(), "AK_REUSE", "SECRET_REUSE")
 	let client = S3Client.New(cfg).WithTimeoutMs(1500).WithKeepAlive(true)
 	let emptyQ: List[QueryParam] = []
 	let emptyH: Map[String, String] = [:]
 	match client.DoSignedRequest("GET", "bkt", "seed.txt", emptyQ, emptyH, "") {
 		.Ok(resp) => {
 			if resp.status != 200 {
-				t.Fail("seed GET failed with status " + I64ToString(resp.status))
+				t.Fail("seed GET failed with status " + resp.status.ToString())
 			}
 		}
 		.Err(e) => t.Fail("seed GET failed: " + e)
@@ -1929,14 +1929,14 @@ fun TestReusedConnReadFailureRetriesSafeGet(t: ^testing.Test) {
 		2
 	}
 
-	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port), "AK_RETRY", "SECRET_RETRY")
+	let cfg = S3Config.Minio("http://127.0.0.1:" + port.ToString(), "AK_RETRY", "SECRET_RETRY")
 	let client = S3Client.New(cfg).WithTimeoutMs(1500).WithKeepAlive(true)
 	let emptyQ: List[QueryParam] = []
 	let emptyH: Map[String, String] = [:]
 	match client.DoSignedRequest("GET", "bkt", "seed.txt", emptyQ, emptyH, "") {
 		.Ok(resp) => {
 			if resp.status != 200 {
-				t.Fail("seed GET failed with status " + I64ToString(resp.status))
+				t.Fail("seed GET failed with status " + resp.status.ToString())
 			}
 		}
 		.Err(e) => t.Fail("seed GET failed: " + e)
@@ -2088,7 +2088,7 @@ fun StressMockHandleConn(conn: net.TcpStream, handled: Mutex[I64]) -> I64 {
 			*n += 1
 		})
 		let body = "ok:" + parsed.0 + ":" + parsed.1
-		let resp = "HTTP/1.1 200 OK\r\nContent-Length: " + I64ToString(body.Len()) + "\r\nConnection: keep-alive\r\n\r\n" + body
+		let resp = "HTTP/1.1 200 OK\r\nContent-Length: " + body.Len().ToString() + "\r\nConnection: keep-alive\r\n\r\n" + body
 		match SendAllTcp(c, resp) {
 			.Ok(_) => {}
 			.Err(_) => return 0
@@ -2148,7 +2148,7 @@ fun TestConcurrentKeepAlivePoolReuseStress(t: ^testing.Test) {
 	let handled = Mutex[I64].New(0)
 	let srvTask = spawn StressMockServe(listener, stop, handled)
 
-	let cfg = S3Config.Minio("http://127.0.0.1:" + I64ToString(port as I64), "AKIA_STRESS", "SECRET_STRESS")
+	let cfg = S3Config.Minio("http://127.0.0.1:" + (port as I64).ToString(), "AKIA_STRESS", "SECRET_STRESS")
 	let client = S3Client.New(cfg).WithTimeoutMs(3000).WithKeepAlive(true)
 	let workerCount: I64 = 8
 	let requestsPerWorker: I64 = 20
@@ -2163,7 +2163,7 @@ fun TestConcurrentKeepAlivePoolReuseStress(t: ^testing.Test) {
 			var ok: I64 = 0
 			var ri: I64 = 0
 			for ri < requestsPerWorker {
-				let key = "worker-" + I64ToString(workerId) + "/obj-" + I64ToString(ri) + ".txt"
+				let key = "worker-" + workerId.ToString() + "/obj-" + ri.ToString() + ".txt"
 				let expected = "ok:GET:/bkt/" + key
 				match client.GetObject("bkt", key) {
 					.Ok(obj) => {
@@ -2212,7 +2212,7 @@ fun TestConcurrentKeepAlivePoolReuseStress(t: ^testing.Test) {
 	}
 	let accepted = srvTask.Join()
 	listener.Close()
-	t.Assert(accepted >= 1, "expected at least one accepted connection, got " + I64ToString(accepted))
+	t.Assert(accepted >= 1, "expected at least one accepted connection, got " + accepted.ToString())
 	t.Equal(handled.Get(), totalRequests)
 }
 
@@ -2238,7 +2238,7 @@ fun TestIpv6LoopbackClientRequestAndHostHeader(t: ^testing.Test) {
 							conn.Close()
 							return -1
 						}
-						let expectedHost = "Host: [::1]:" + I64ToString(port)
+						let expectedHost = "Host: [::1]:" + port.ToString()
 						if !req.0.Contains(expectedHost) {
 							conn.Close()
 							return -2
@@ -2260,7 +2260,7 @@ fun TestIpv6LoopbackClientRequestAndHostHeader(t: ^testing.Test) {
 			.Err(_) => 0
 		}
 	}
-	let cfg = S3Config.Minio("http://[::1]:" + I64ToString(port), "AK_V6", "SECRET_V6")
+	let cfg = S3Config.Minio("http://[::1]:" + port.ToString(), "AK_V6", "SECRET_V6")
 	let client = S3Client.New(cfg).WithTimeoutMs(3000).WithKeepAlive(false)
 	match client.GetObjectBytes("bkt", "v6.txt") {
 		.Ok(out) => {

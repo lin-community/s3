@@ -338,7 +338,7 @@ fun ValidateResponseContentLength(headStr: String) -> I64 ! String {
 					}
 					if found {
 						if parsed != cl {
-							return .Err("s3: conflicting duplicate Content-Length headers in response (" + I64ToString(cl) + " vs " + I64ToString(parsed) + ")")
+							return .Err("s3: conflicting duplicate Content-Length headers in response (" + cl.ToString() + " vs " + parsed.ToString() + ")")
 						}
 					} else {
 						found = true
@@ -632,7 +632,7 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 	if hasContentLen {
 		let received = buf.Len() - bodyStart
 		if received < contentLen {
-			return .Err("s3: truncated HTTP response body (Content-Length " + I64ToString(contentLen) + ", received " + I64ToString(received) + ")")
+			return .Err("s3: truncated HTTP response body (Content-Length " + contentLen.ToString() + ", received " + received.ToString() + ")")
 		}
 	}
 	let bodyEnd = if hasContentLen { bodyStart + contentLen } else { buf.Len() }
@@ -749,7 +749,7 @@ fun FormatS3HttpError(resp: http.Response) -> String {
 	if let .Ok(s3Err) = ParseErrorXml(resp.body, resp.status) {
 		return s3Err.ToString()
 	}
-	"s3: HTTP " + I64ToString(resp.status) + " " + resp.statusText
+	"s3: HTTP " + resp.status.ToString() + " " + resp.statusText
 }
 
 fun FormatS3RawError(resp: RawHttpResponse) -> String {
@@ -757,7 +757,7 @@ fun FormatS3RawError(resp: RawHttpResponse) -> String {
 	if let .Ok(s3Err) = ParseErrorXml(bodyStr, resp.status) {
 		return s3Err.ToString()
 	}
-	"s3: HTTP " + I64ToString(resp.status) + " " + resp.statusText
+	"s3: HTTP " + resp.status.ToString() + " " + resp.statusText
 }
 
 pub struct S3Client {
@@ -1147,7 +1147,7 @@ def S3Client {
 			query.Push(QueryParam.New("delimiter", delimiter))
 		}
 		if maxKeys > 0 {
-			query.Push(QueryParam.New("max-keys", I64ToString(maxKeys)))
+			query.Push(QueryParam.New("max-keys", maxKeys.ToString()))
 		}
 		if continuationToken != "" {
 			query.Push(QueryParam.New("continuation-token", continuationToken))

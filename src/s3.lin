@@ -313,15 +313,15 @@ fun ParseI64Strict(s: String) -> ?I64 {
 }
 
 fun Pad2(v: I64) -> String {
-	if v < 10 { return "0" + I64ToString(v) }
-	I64ToString(v)
+	if v < 10 { return "0" + v.ToString() }
+	v.ToString()
 }
 
 fun Pad4(v: I64) -> String {
-	if v < 10 { return "000" + I64ToString(v) }
-	if v < 100 { return "00" + I64ToString(v) }
-	if v < 1000 { return "0" + I64ToString(v) }
-	I64ToString(v)
+	if v < 10 { return "000" + v.ToString() }
+	if v < 100 { return "00" + v.ToString() }
+	if v < 1000 { return "0" + v.ToString() }
+	v.ToString()
 }
 
 /// Converts a Unix UTC timestamp in seconds into AWS ISO-8601 basic format (`YYYYMMDDTHHMMSSZ`).
@@ -907,7 +907,7 @@ pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Requ
 	}
 
 	let encodedPath = CanonicalUri(rawPath)
-	let hostHeader = if port != defaultPort { targetHost + ":" + I64ToString(port) } else { targetHost }
+	let hostHeader = if port != defaultPort { targetHost + ":" + port.ToString() } else { targetHost }
 	let baseUrl = scheme + "://" + hostHeader + encodedPath
 
 	.Ok(RequestTarget{
@@ -942,7 +942,7 @@ pub fun PresignUrlAt(cfg: S3Config, method: String, bucket: String, key: String,
 	query.Push(QueryParam.New("X-Amz-Algorithm", SIGV4_ALGORITHM))
 	query.Push(QueryParam.New("X-Amz-Credential", cfg.accessKey + "/" + credScope))
 	query.Push(QueryParam.New("X-Amz-Date", amzDate))
-	query.Push(QueryParam.New("X-Amz-Expires", I64ToString(expiresSeconds)))
+	query.Push(QueryParam.New("X-Amz-Expires", expiresSeconds.ToString()))
 	query.Push(QueryParam.New("X-Amz-SignedHeaders", "host"))
 	if cfg.sessionToken != "" {
 		query.Push(QueryParam.New("X-Amz-Security-Token", cfg.sessionToken))
