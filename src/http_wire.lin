@@ -12,7 +12,7 @@ import tls
 
 /// Reads an HTTP/1.1 response from `conn` in O(n) time without re-scanning or re-parsing headers.
 /// Returns the parsed response and any unconsumed trailing bytes (for keep-alive reuse).
-fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: Bool, timeoutMs: I64) -> struct(RawHttpResponse, List[U8]) ! String {
+fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: Bool, timeoutMs: I64) -> struct(RawHttpResponse, List[U8]) ! S3Error {
 	conn.SetReadTimeout(time.Duration.FromMillis(if timeoutMs > 0 { timeoutMs } else { DEFAULT_TIMEOUT_MS }))
 	let buf: List[U8] = []
 	if initialBuf.Len() > 0 {
@@ -45,7 +45,7 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 			let sep = FindCrlfCrlfBytes(buf, scanPos)
 			if sep >= 0 {
 				if sep + 4 > MAX_RESPONSE_HEADER_BYTES {
-					return .Err("s3: HTTP response headers exceed 64 KiB")
+					return .Err(S3Error.New(.LimitExceeded, "HTTP response headers exceed 64 KiB"))
 				}
 				let headStr = SliceBytesToString(buf, 0, sep)
 				let headInfo = try ParseHttpHeadOnce(headStr)
@@ -58,7 +58,7 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 				chunkCursor = bodyStart
 				if headInfo.4 >= 0 {
 					if headInfo.4 > MAX_RESPONSE_BODY_BYTES {
-						return .Err("s3: HTTP response body exceeds 64 MiB")
+						return .Err(S3Error.New(.LimitExceeded, "HTTP response body exceeds 64 MiB"))
 					}
 					hasContentLen = true
 					contentLen = headInfo.4
@@ -70,7 +70,7 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 				noBody = isHead || status == 204 || status == 304 || status >= 100 && status < 200
 			} else {
 				if buf.Len() > MAX_RESPONSE_HEADER_BYTES {
-					return .Err("s3: HTTP response headers exceed 64 KiB")
+					return .Err(S3Error.New(.LimitExceeded, "HTTP response headers exceed 64 KiB"))
 				}
 				// Back up 3 bytes so `\r\n\r\n` split across recv boundaries is always matched.
 				scanPos = if buf.Len() > 3 { buf.Len() - 3 } else { 0 }
@@ -100,7 +100,7 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 						let crlf = FindCrlfBytes(buf, chunkCursor)
 						if crlf < 0 {
 							if buf.Len() - chunkCursor > MAX_CHUNK_SIZE_LINE_BYTES {
-								return .Err("s3: chunked size line exceeds limit")
+								return .Err(S3Error.New(.LimitExceeded, "chunked size line exceeds limit"))
 							}
 							break
 						}
@@ -111,10 +111,10 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 						}
 						let sz = match ParseHexI64(TrimSpaces(sizeHex)) {
 							.Some(v) => v
-							.None => return .Err("s3: invalid chunk size in chunked response")
+							.None => return .Err(S3Error.New(.Protocol, "invalid chunk size in chunked response"))
 						}
 						if sz > MAX_RESPONSE_BODY_BYTES - chunkOut.Len() {
-							return .Err("s3: HTTP response body exceeds 64 MiB")
+							return .Err(S3Error.New(.LimitExceeded, "HTTP response body exceeds 64 MiB"))
 						}
 						chunkCursor = crlf + 2
 						if sz == 0 {
@@ -137,7 +137,7 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 							if chunkSkipCrlf {
 								if buf.Len() - chunkCursor < 2 { break }
 								if buf[chunkCursor] != b'\r' || buf[chunkCursor + 1] != b'\n' {
-									return .Err("s3: malformed chunked transfer-encoding (missing chunk trailer CRLF)")
+									return .Err(S3Error.New(.Protocol, "malformed chunked transfer-encoding (missing chunk trailer CRLF)"))
 								}
 								chunkCursor += 2
 								chunkSkipCrlf = false
@@ -149,13 +149,13 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 						let crlf = FindCrlfBytes(buf, chunkCursor)
 						if crlf < 0 {
 							if buf.Len() - chunkCursor > MAX_RESPONSE_HEADER_BYTES - trailerBytes {
-								return .Err("s3: HTTP response trailers exceed 64 KiB")
+								return .Err(S3Error.New(.LimitExceeded, "HTTP response trailers exceed 64 KiB"))
 							}
 							break
 						}
 						trailerBytes += crlf - chunkCursor + 2
 						if trailerBytes > MAX_RESPONSE_HEADER_BYTES {
-							return .Err("s3: HTTP response trailers exceed 64 KiB")
+							return .Err(S3Error.New(.LimitExceeded, "HTTP response trailers exceed 64 KiB"))
 						}
 						if crlf == chunkCursor {
 							chunkCursor = crlf + 2
@@ -195,7 +195,7 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 					}, leftover))
 				}
 			} else if buf.Len() - bodyStart > MAX_RESPONSE_BODY_BYTES {
-				return .Err("s3: HTTP response body exceeds 64 MiB")
+				return .Err(S3Error.New(.LimitExceeded, "HTTP response body exceeds 64 MiB"))
 			}
 		}
 
@@ -204,15 +204,21 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 				if got == 0 { break }
 			}
 			.Err(e) => {
-				if !headerParsed { return .Err("s3: http recv failed: " + e.message) }
+				if !headerParsed {
+					return .Err(ClassifyTransportError("http recv failed: " + e.message, false))
+				}
 				break
 			}
 		}
 	}
 
-	if !headerParsed { return .Err("s3: empty HTTP response from server") }
+	if !headerParsed {
+		return .Err(S3Error.New(.Protocol, "empty HTTP response from server"))
+	}
 	if isChunked {
-		if chunkState != 3 { return .Err("s3: truncated chunked HTTP response") }
+		if chunkState != 3 {
+			return .Err(S3Error.New(.Protocol, "truncated chunked HTTP response"))
+		}
 		let emptyLeft: List[U8] = []
 		return .Ok(.(RawHttpResponse{
 			status: status
@@ -226,7 +232,7 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 	if hasContentLen {
 		let received = buf.Len() - bodyStart
 		if received < contentLen {
-			return .Err("s3: truncated HTTP response body (Content-Length " + contentLen.ToString() + ", received " + received.ToString() + ")")
+			return .Err(S3Error.New(.Protocol, "truncated HTTP response body (Content-Length " + contentLen.ToString() + ", received " + received.ToString() + ")"))
 		}
 	}
 	let bodyEnd = if hasContentLen { bodyStart + contentLen } else { buf.Len() }
@@ -252,26 +258,26 @@ fun IsHeaderTokenChar(b: U8) -> Bool {
 	b == b'^' || b == b'_' || b == 96 as U8 || b == b'|' || b == b'~'
 }
 
-fun ValidateRequestHeaderName(name: String) -> Unit ! String {
+fun ValidateRequestHeaderName(name: String) -> Unit ! S3Error {
 	if name.Len() == 0 {
-		return .Err("s3: InvalidInput: invalid request header name: empty")
+		return .Err(S3Error.New(.InvalidInput, "invalid request header name: empty"))
 	}
 	var i: I64 = 0
 	for i < name.Len() {
 		if !IsHeaderTokenChar(name.ByteAt(i)) {
-			return .Err("s3: InvalidInput: invalid request header name: CRLF/NUL or illegal token character")
+			return .Err(S3Error.New(.InvalidInput, "invalid request header name: CRLF/NUL or illegal token character"))
 		}
 		i += 1
 	}
 	.Ok(.())
 }
 
-fun ValidateRequestHeaderValue(name: String, value: String) -> Unit ! String {
+fun ValidateRequestHeaderValue(name: String, value: String) -> Unit ! S3Error {
 	var i: I64 = 0
 	for i < value.Len() {
 		let b = value.ByteAt(i)
 		if b == b'\r' || b == b'\n' || b == 0 as U8 {
-			return .Err("s3: InvalidInput: invalid request header value for \"" + name + "\": CRLF/NUL injection rejected")
+			return .Err(S3Error.New(.InvalidInput, "invalid request header value for \"" + name + "\": CRLF/NUL injection rejected"))
 		}
 		i += 1
 	}
@@ -279,7 +285,7 @@ fun ValidateRequestHeaderValue(name: String, value: String) -> Unit ! String {
 }
 
 /// Validates every request header name and value before signing or transmission.
-fun ValidateRequestHeaders(headers: Map[String, String]) -> Unit ! String {
+fun ValidateRequestHeaders(headers: Map[String, String]) -> Unit ! S3Error {
 	let keys = headers.Keys()
 	var i: I64 = 0
 	for i < keys.Len() {
@@ -293,14 +299,14 @@ fun ValidateRequestHeaders(headers: Map[String, String]) -> Unit ! String {
 
 /// Validates an HTTP method as a non-empty RFC 9110 token, rejecting whitespace,
 /// CR/LF, control characters, and delimiter characters before signing or sending.
-fun ValidateHttpMethod(method: String) -> String ! String {
+fun ValidateHttpMethod(method: String) -> String ! S3Error {
 	if method.Len() == 0 {
-		return .Err("s3: InvalidInput: invalid HTTP method: empty")
+		return .Err(S3Error.New(.InvalidInput, "invalid HTTP method: empty"))
 	}
 	var i: I64 = 0
 	for i < method.Len() {
 		if !IsHeaderTokenChar(method.ByteAt(i)) {
-			return .Err("s3: InvalidInput: invalid HTTP method: whitespace, CRLF, control character, or illegal token character")
+			return .Err(S3Error.New(.InvalidInput, "invalid HTTP method: whitespace, CRLF, control character, or illegal token character"))
 		}
 		i += 1
 	}
@@ -312,7 +318,7 @@ fun ValidateHttpMethod(method: String) -> String ! String {
 /// Certificate and hostname verification stay enabled by default; a custom PEM
 /// root CA bundle can be supplied via `S3Config.WithRootCaPem`. Timeouts apply
 /// to TLS socket reads/writes, and response headers/body are bounded by `tls`.
-fun SendHttpsTlsRaw(config: S3Config, method: String, fullUrl: String, headers: Map[String, String], body: List[U8], timeoutMs: I64) -> RawHttpResponse ! String {
+fun SendHttpsTlsRaw(config: S3Config, method: String, fullUrl: String, headers: Map[String, String], body: List[U8], timeoutMs: I64) -> RawHttpResponse ! S3Error {
 	var tlsConfig = tls.TlsClientConfig.Default()
 	let effectiveTimeout = if timeoutMs > 0 { timeoutMs } else { DEFAULT_TIMEOUT_MS }
 	tlsConfig.readTimeoutMs = effectiveTimeout
@@ -320,14 +326,14 @@ fun SendHttpsTlsRaw(config: S3Config, method: String, fullUrl: String, headers: 
 	let alpn: List[String] = ["http/1.1"]
 	tlsConfig.alpnProtocols = alpn
 	if config.rootCaPem != "" {
-		match tlsConfig.AddRootCaPem(config.rootCaPem) {
+		match tlsConfig.AddRootCaPemTyped(config.rootCaPem) {
 			.Ok(_) => {}
-			.Err(e) => return .Err("s3: InvalidInput: invalid TLS root CA PEM: " + e)
+			.Err(e) => return .Err(S3Error.New(.InvalidInput, "invalid TLS root CA PEM: " + e.ToString()))
 		}
 	}
 	let resp = match tls.HttpsRequest(method, fullUrl, headers, body, tlsConfig) {
 		.Ok(r) => r
-		.Err(e) => return .Err("s3: HTTPS request failed: " + e)
+		.Err(e) => return .Err(ClassifyTransportError("HTTPS request failed: " + e, true))
 	}
 	.Ok(RawHttpResponse{
 		status: resp.statusCode
@@ -339,19 +345,35 @@ fun SendHttpsTlsRaw(config: S3Config, method: String, fullUrl: String, headers: 
 	})
 }
 
-fun FormatS3HttpError(resp: http.Response) -> String {
+fun FormatS3HttpError(resp: http.Response) -> S3Error {
 	if let .Ok(s3Err) = ParseErrorXml(resp.body, resp.status) {
-		return s3Err.ToString()
+		return s3Err
 	}
-	"s3: HTTP " + resp.status.ToString() + " " + resp.statusText
+	S3Error{
+		kind: .Service
+		message: resp.statusText
+		statusCode: resp.status
+		code: ""
+		resource: ""
+		requestId: ""
+		hostId: ""
+	}
 }
 
-fun FormatS3RawError(resp: RawHttpResponse) -> String {
+fun FormatS3RawError(resp: RawHttpResponse) -> S3Error {
 	let bodyStr = BytesToString(resp.body)
 	if let .Ok(s3Err) = ParseErrorXml(bodyStr, resp.status) {
-		return s3Err.ToString()
+		return s3Err
 	}
-	"s3: HTTP " + resp.status.ToString() + " " + resp.statusText
+	S3Error{
+		kind: .Service
+		message: resp.statusText
+		statusCode: resp.status
+		code: ""
+		resource: ""
+		requestId: ""
+		hostId: ""
+	}
 }
 
 pub struct S3Client {
@@ -458,12 +480,12 @@ def S3Client {
 	}
 
 	/// Generates an AWS SigV4 presigned `GET` URL valid for `expiresSeconds` (1..604800).
-	pub fun PresignGet(self, bucket: String, key: String, expiresSeconds: I64) -> String ! String {
+	pub fun PresignGet(self, bucket: String, key: String, expiresSeconds: I64) -> String ! S3Error {
 		PresignGetAt(self.config, bucket, key, expiresSeconds, NowAmzDate())
 	}
 
 	/// Generates an AWS SigV4 presigned `PUT` URL valid for `expiresSeconds` (1..604800).
-	pub fun PresignPut(self, bucket: String, key: String, expiresSeconds: I64) -> String ! String {
+	pub fun PresignPut(self, bucket: String, key: String, expiresSeconds: I64) -> String ! S3Error {
 		PresignPutAt(self.config, bucket, key, expiresSeconds, NowAmzDate())
 	}
 }

@@ -11,7 +11,7 @@ import std.time
 import tls
 
 def S3Client {
-	fun DoSignedRequestRaw(self, method: String, bucket: String, key: String, query: List[QueryParam], extraHeaders: Map[String, String], bodyBytes: List[U8], bodyStrOpt: ?String) -> RawHttpResponse ! String {
+	fun DoSignedRequestRaw(self, method: String, bucket: String, key: String, query: List[QueryParam], extraHeaders: Map[String, String], bodyBytes: List[U8], bodyStrOpt: ?String) -> RawHttpResponse ! S3Error {
 		let upperMethod = try ValidateHttpMethod(method)
 		let target = try ResolveRequestTarget(self.config, bucket, key)
 		let amzDate = NowAmzDate()
@@ -109,7 +109,7 @@ def S3Client {
 				} else {
 					reusedConn.Close()
 					if attempt.sent > 0 && !SafeToRetryAfterReuse(upperMethod) {
-						return .Err(attempt.err)
+						return .Err(ClassifyTransportError(attempt.err, false))
 					}
 				}
 			}
@@ -118,13 +118,15 @@ def S3Client {
 		let effectiveTimeout = time.Duration.FromMillis(if self.timeoutMs > 0 { self.timeoutMs } else { DEFAULT_TIMEOUT_MS })
 		let ips = match net.Resolve(target.host) {
 			.Ok(addrs) => addrs
-			.Err(e) => return .Err(e.message)
+			.Err(e) => return .Err(ClassifyTransportError(e.message, false))
 		}
-		if ips.Len() == 0 { return .Err("s3: failed to resolve host: " + target.host) }
+		if ips.Len() == 0 {
+			return .Err(S3Error.New(.Io, "failed to resolve host: " + target.host))
+		}
 		let remoteAddr = net.SocketAddr.New(ips[0], target.port as U16)
 		var conn = match net.TcpStream.ConnectWith(remoteAddr, net.ConnectOptions{ timeout: effectiveTimeout; noDelay: true }) {
 			.Ok(c) => c
-			.Err(e) => return .Err(e.message)
+			.Err(e) => return .Err(ClassifyTransportError(e.message, false))
 		}
 		conn.SetWriteTimeout(effectiveTimeout)
 
@@ -165,7 +167,7 @@ def S3Client {
 	}
 
 	/// Signs and executes an S3 HTTP/HTTPS request, returning the raw `std.http.Response`.
-	pub fun DoSignedRequest(self, method: String, bucket: String, key: String, query: List[QueryParam], extraHeaders: Map[String, String], body: String) -> http.Response ! String {
+	pub fun DoSignedRequest(self, method: String, bucket: String, key: String, query: List[QueryParam], extraHeaders: Map[String, String], body: String) -> http.Response ! S3Error {
 		let emptyBytes: List[U8] = []
 		let raw = try self.DoSignedRequestRaw(method, bucket, key, query, extraHeaders, emptyBytes, .Some(body))
 		.Ok(http.Response{
@@ -177,7 +179,7 @@ def S3Client {
 	}
 
 	/// Downloads an object from `bucket`/`key` (`GET`) as a `String`.
-	pub fun GetObject(self, bucket: String, key: String) -> GetObjectOutput ! String {
+	pub fun GetObject(self, bucket: String, key: String) -> GetObjectOutput ! S3Error {
 		let emptyQ: List[QueryParam] = []
 		let emptyH: Map[String, String] = [:]
 		let emptyB: List[U8] = []
@@ -198,7 +200,7 @@ def S3Client {
 	}
 
 	/// Downloads a binary object from `bucket`/`key` (`GET`) as lossless `List[U8]`.
-	pub fun GetObjectBytes(self, bucket: String, key: String) -> GetObjectBytesOutput ! String {
+	pub fun GetObjectBytes(self, bucket: String, key: String) -> GetObjectBytesOutput ! S3Error {
 		let emptyQ: List[QueryParam] = []
 		let emptyH: Map[String, String] = [:]
 		let emptyB: List[U8] = []
@@ -218,7 +220,7 @@ def S3Client {
 	}
 
 	/// Uploads `body` to `bucket`/`key` (`PUT`) with optional `contentType` (defaults to `application/octet-stream`).
-	pub fun PutObject(self, bucket: String, key: String, body: String, contentType: String) -> PutObjectOutput ! String {
+	pub fun PutObject(self, bucket: String, key: String, body: String, contentType: String) -> PutObjectOutput ! S3Error {
 		let emptyQ: List[QueryParam] = []
 		let hdrs: Map[String, String] = [:]
 		let ct = if contentType == "" { "application/octet-stream" } else { contentType }
@@ -232,7 +234,7 @@ def S3Client {
 	}
 
 	/// Uploads raw binary `body` bytes (`List[U8]`) to `bucket`/`key` (`PUT`) with optional `contentType`.
-	pub fun PutObjectBytes(self, bucket: String, key: String, body: List[U8], contentType: String) -> PutObjectOutput ! String {
+	pub fun PutObjectBytes(self, bucket: String, key: String, body: List[U8], contentType: String) -> PutObjectOutput ! S3Error {
 		let emptyQ: List[QueryParam] = []
 		let hdrs: Map[String, String] = [:]
 		let ct = if contentType == "" { "application/octet-stream" } else { contentType }
@@ -245,7 +247,7 @@ def S3Client {
 	}
 
 	/// Fetches object metadata without downloading the body (`HEAD`).
-	pub fun HeadObject(self, bucket: String, key: String) -> HeadObjectOutput ! String {
+	pub fun HeadObject(self, bucket: String, key: String) -> HeadObjectOutput ! S3Error {
 		let emptyQ: List[QueryParam] = []
 		let emptyH: Map[String, String] = [:]
 		let emptyB: List[U8] = []
@@ -264,7 +266,7 @@ def S3Client {
 	}
 
 	/// Deletes an object from `bucket`/`key` (`DELETE`).
-	pub fun DeleteObject(self, bucket: String, key: String) -> Unit ! String {
+	pub fun DeleteObject(self, bucket: String, key: String) -> Unit ! S3Error {
 		let emptyQ: List[QueryParam] = []
 		let emptyH: Map[String, String] = [:]
 		let emptyB: List[U8] = []
@@ -276,7 +278,7 @@ def S3Client {
 	}
 
 	/// Lists objects in `bucket` using S3 `ListObjectsV2` (`list-type=2`).
-	pub fun ListObjectsV2(self, bucket: String, prefix: String, delimiter: String, maxKeys: I64, continuationToken: String) -> ListObjectsResult ! String {
+	pub fun ListObjectsV2(self, bucket: String, prefix: String, delimiter: String, maxKeys: I64, continuationToken: String) -> ListObjectsResult ! S3Error {
 		let query: List[QueryParam] = [QueryParam.New("list-type", "2")]
 		if prefix != "" {
 			query.Push(QueryParam.New("prefix", prefix))
@@ -300,7 +302,7 @@ def S3Client {
 	}
 
 	/// Creates a new bucket (`PUT /<bucket>`).
-	pub fun CreateBucket(self, bucket: String) -> Unit ! String {
+	pub fun CreateBucket(self, bucket: String) -> Unit ! S3Error {
 		let emptyQ: List[QueryParam] = []
 		let emptyH: Map[String, String] = [:]
 		let emptyB: List[U8] = []
@@ -312,7 +314,7 @@ def S3Client {
 	}
 
 	/// Deletes an empty bucket (`DELETE /<bucket>`).
-	pub fun DeleteBucket(self, bucket: String) -> Unit ! String {
+	pub fun DeleteBucket(self, bucket: String) -> Unit ! S3Error {
 		let emptyQ: List[QueryParam] = []
 		let emptyH: Map[String, String] = [:]
 		let emptyB: List[U8] = []

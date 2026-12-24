@@ -1,0 +1,149 @@
+//! Structured error types for `s3`.
+
+/// Error category for `S3Error`.
+pub enum S3ErrorKind {
+	InvalidInput
+	InvalidConfig
+	Protocol
+	Parse
+	LimitExceeded
+	Timeout
+	Io
+	Tls
+	Service
+	Internal
+}
+
+def S3ErrorKind: Eq, ToString {
+	pub fun Eq(self, other: S3ErrorKind) -> Bool {
+		match self {
+			.InvalidInput => match other {
+				.InvalidInput => true
+				_ => false
+			}
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.Protocol => match other {
+				.Protocol => true
+				_ => false
+			}
+			.Parse => match other {
+				.Parse => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Timeout => match other {
+				.Timeout => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+			.Tls => match other {
+				.Tls => true
+				_ => false
+			}
+			.Service => match other {
+				.Service => true
+				_ => false
+			}
+			.Internal => match other {
+				.Internal => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "InvalidInput"
+			.InvalidConfig => "InvalidConfig"
+			.Protocol => "Protocol"
+			.Parse => "Parse"
+			.LimitExceeded => "LimitExceeded"
+			.Timeout => "Timeout"
+			.Io => "Io"
+			.Tls => "Tls"
+			.Service => "Service"
+			.Internal => "Internal"
+		}
+	}
+}
+
+/// Structured error returned by all fallible `s3` operations.
+///
+/// For S3 HTTP/XML `<Error>` responses, `kind` is `.Service` and `statusCode`,
+/// `code`, `resource`, `requestId`, and `hostId` are populated.
+pub struct S3Error {
+	pub kind: S3ErrorKind = .Service
+	pub message: String = ""
+	pub statusCode: I64 = 0
+	pub code: String = ""
+	pub resource: String = ""
+	pub requestId: String = ""
+	pub hostId: String = ""
+}
+
+def S3Error {
+	/// Constructs a structured `S3Error` with the given `kind` and `message`.
+	pub fun New(kind: S3ErrorKind, message: String) -> S3Error {
+		S3Error{
+			kind: kind
+			message: message
+			statusCode: 0
+			code: ""
+			resource: ""
+			requestId: ""
+			hostId: ""
+		}
+	}
+}
+
+def S3Error: Eq, ToString {
+	pub fun Eq(self, other: S3Error) -> Bool {
+		self.kind == other.kind && self.statusCode == other.statusCode && self.code == other.code && self.message == other.message && self.resource == other.resource && self.requestId == other.requestId && self.hostId == other.hostId
+	}
+
+	pub fun ToString(self) -> String {
+		if self.statusCode > 0 {
+			let sb = StringBuilder.New()
+			sb.Append("s3 error (HTTP ")
+			sb.AppendI64(self.statusCode)
+			if self.code != "" {
+				sb.Append(" ")
+				sb.Append(self.code)
+			}
+			sb.Append("): ")
+			if self.message != "" {
+				sb.Append(self.message)
+			} else {
+				sb.Append("request failed")
+			}
+			if self.requestId != "" {
+				sb.Append(" [RequestId=")
+				sb.Append(self.requestId)
+				sb.Append("]")
+			}
+			return sb.Build()
+		}
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+fun ClassifyTransportError(msg: String, isTls: Bool) -> S3Error {
+	let lower = AsciiToLower(msg)
+	if lower.Contains("timeout") || lower.Contains("timed out") {
+		return S3Error.New(.Timeout, msg)
+	}
+	if lower.Contains("exceed") || lower.Contains("too large") || lower.Contains("limit") {
+		return S3Error.New(.LimitExceeded, msg)
+	}
+	if isTls { return S3Error.New(.Tls, msg) }
+	S3Error.New(.Io, msg)
+}

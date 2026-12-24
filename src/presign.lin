@@ -18,7 +18,7 @@ pub struct RequestTarget {
 }
 
 /// Resolves an `S3Config`, `bucket`, and `key` into a concrete HTTP target (path-style or virtual-hosted-style).
-pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> RequestTarget ! String {
+pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> RequestTarget ! S3Error {
 	try ValidateBucketName(bucket)
 	let ep = TrimSpaces(cfg.endpoint)
 	var scheme = ""
@@ -33,7 +33,7 @@ pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Requ
 		rest = ep[7..ep.Len()]
 		defaultPort = HTTP_DEFAULT_PORT
 	} else {
-		return .Err("s3: endpoint must start with http:// or https://")
+		return .Err(S3Error.New(.InvalidConfig, "endpoint must start with http:// or https://"))
 	}
 
 	var slash = rest.Len()
@@ -46,7 +46,9 @@ pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Requ
 		i += 1
 	}
 	let authority = rest[0..slash]
-	if authority.Len() == 0 { return .Err("s3: empty host in endpoint") }
+	if authority.Len() == 0 {
+		return .Err(S3Error.New(.InvalidConfig, "empty host in endpoint"))
+	}
 
 	// Optional endpoint base path (strip trailing slash)
 	var basePath = if slash < rest.Len() { rest[slash..rest.Len()] } else { "" }
@@ -59,16 +61,20 @@ pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Requ
 	var port = defaultPort
 	if authority.ByteAt(0) == b'[' {
 		let closeBracket = FindByteFrom(authority, b']', 0, authority.Len())
-		if closeBracket < 0 { return .Err("s3: unterminated IPv6 host in endpoint") }
-		if closeBracket == 1 { return .Err("s3: empty IPv6 host in endpoint") }
+		if closeBracket < 0 {
+			return .Err(S3Error.New(.InvalidConfig, "unterminated IPv6 host in endpoint"))
+		}
+		if closeBracket == 1 {
+			return .Err(S3Error.New(.InvalidConfig, "empty IPv6 host in endpoint"))
+		}
 		epHost = authority[0..closeBracket + 1]
 		if closeBracket + 1 < authority.Len() {
 			if authority.ByteAt(closeBracket + 1) != b':' {
-				return .Err("s3: invalid authority suffix after IPv6 host")
+				return .Err(S3Error.New(.InvalidConfig, "invalid authority suffix after IPv6 host"))
 			}
 			port = match ParseI64Strict(authority[closeBracket + 2..authority.Len()]) {
 				.Some(p) => p
-				.None => return .Err("s3: invalid port in endpoint")
+				.None => return .Err(S3Error.New(.InvalidConfig, "invalid port in endpoint"))
 			}
 		}
 	} else {
@@ -85,16 +91,18 @@ pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Requ
 			epHost = authority[0..colon]
 			port = match ParseI64Strict(authority[colon + 1..authority.Len()]) {
 				.Some(p) => p
-				.None => return .Err("s3: invalid port in endpoint")
+				.None => return .Err(S3Error.New(.InvalidConfig, "invalid port in endpoint"))
 			}
 		}
 	}
-	if epHost.Len() == 0 { return .Err("s3: empty host in endpoint") }
+	if epHost.Len() == 0 {
+		return .Err(S3Error.New(.InvalidConfig, "empty host in endpoint"))
+	}
 	if port <= 0 || port > MAX_TCP_PORT {
-		return .Err("s3: endpoint port out of range (1..65535)")
+		return .Err(S3Error.New(.InvalidConfig, "endpoint port out of range (1..65535)"))
 	}
 	if authority.ByteAt(0) == b'[' && !cfg.pathStyle {
-		return .Err("s3: IPv6 literal endpoints require path-style addressing")
+		return .Err(S3Error.New(.InvalidConfig, "IPv6 literal endpoints require path-style addressing"))
 	}
 
 	var cleanKey = key
@@ -139,10 +147,10 @@ pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Requ
 }
 
 /// Generates an AWS SigV4 presigned URL at explicit UTC timestamp `amzDate` (`YYYYMMDDTHHMMSSZ`).
-pub fun PresignUrlAt(cfg: S3Config, method: String, bucket: String, key: String, extraQuery: List[QueryParam], expiresSeconds: I64, amzDate: String) -> String ! String {
+pub fun PresignUrlAt(cfg: S3Config, method: String, bucket: String, key: String, extraQuery: List[QueryParam], expiresSeconds: I64, amzDate: String) -> String ! S3Error {
 	try ValidateAmzDate(amzDate)
 	if expiresSeconds <= 0 || expiresSeconds > MAX_PRESIGN_EXPIRES {
-		return .Err("s3: presign expiresSeconds must be in 1..604800")
+		return .Err(S3Error.New(.InvalidInput, "presign expiresSeconds must be in 1..604800"))
 	}
 	let target = try ResolveRequestTarget(cfg, bucket, key)
 	let service = if cfg.service == "" { DEFAULT_SERVICE } else { cfg.service }
@@ -181,13 +189,13 @@ pub fun PresignUrlAt(cfg: S3Config, method: String, bucket: String, key: String,
 }
 
 /// Generates a deterministic AWS SigV4 presigned `GET` URL at UTC timestamp `amzDate`.
-pub fun PresignGetAt(cfg: S3Config, bucket: String, key: String, expiresSeconds: I64, amzDate: String) -> String ! String {
+pub fun PresignGetAt(cfg: S3Config, bucket: String, key: String, expiresSeconds: I64, amzDate: String) -> String ! S3Error {
 	let empty: List[QueryParam] = []
 	PresignUrlAt(cfg, "GET", bucket, key, empty, expiresSeconds, amzDate)
 }
 
 /// Generates a deterministic AWS SigV4 presigned `PUT` URL at UTC timestamp `amzDate`.
-pub fun PresignPutAt(cfg: S3Config, bucket: String, key: String, expiresSeconds: I64, amzDate: String) -> String ! String {
+pub fun PresignPutAt(cfg: S3Config, bucket: String, key: String, expiresSeconds: I64, amzDate: String) -> String ! S3Error {
 	let empty: List[QueryParam] = []
 	PresignUrlAt(cfg, "PUT", bucket, key, empty, expiresSeconds, amzDate)
 }
@@ -215,40 +223,6 @@ pub struct ListObjectsResult {
 	pub nextContinuationToken: String
 	pub contents: List[ObjectInfo]
 	pub commonPrefixes: List[String]
-}
-
-/// Parsed S3 XML error payload (`<Error>`).
-pub struct S3Error {
-	pub statusCode: I64
-	pub code: String
-	pub message: String
-	pub resource: String
-	pub requestId: String
-	pub hostId: String
-}
-
-def S3Error: ToString {
-	pub fun ToString(self) -> String {
-		let sb = StringBuilder.New()
-		sb.Append("s3 error (HTTP ")
-		sb.AppendI64(self.statusCode)
-		if self.code != "" {
-			sb.Append(" ")
-			sb.Append(self.code)
-		}
-		sb.Append("): ")
-		if self.message != "" {
-			sb.Append(self.message)
-		} else {
-			sb.Append("request failed")
-		}
-		if self.requestId != "" {
-			sb.Append(" [RequestId=")
-			sb.Append(self.requestId)
-			sb.Append("]")
-		}
-		sb.Build()
-	}
 }
 
 fun AppendUtf8CodePoint(sb: StringBuilder, cp: I64) {

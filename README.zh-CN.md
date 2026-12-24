@@ -4,8 +4,9 @@
 
 ## 特性
 
-- **零 FFI、全文件 `<= 520L`**（按语义拆分为 `s3` / `sigv4` / `presign` / `xml_parse` / `client` / `http_wire` / `object_ops`）。
-- **SemVer 安全**：依赖已放宽为 `"lin-community/hmac" = ">=0.1.4"`。
+- **零 FFI、全文件 `<= 520L`**（按语义拆分为 `error` / `s3` / `sigv4` / `presign` / `xml_parse` / `client` / `http_wire` / `object_ops`）。
+- **结构化错误（`0.3.0`）**：全部可失败公开 API 返回 `T ! S3Error`（复用 `S3Error`，含 `S3ErrorKind`，实现 `Eq` 与 `ToString`），保留 `statusCode`、`code`、`resource`、`requestId`、`hostId`。
+- **SemVer 安全**：依赖已对齐为 `"lin-community/hmac" = ">=0.2.0"`、`"lin-community/tls" = ">=0.3.6"`。
 
 ## 安装与验证
 

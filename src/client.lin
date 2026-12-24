@@ -141,14 +141,14 @@ fun FindCrlfBytes(buf: List[U8], fromPos: I64) -> I64 {
 	-1
 }
 
-fun DecodeChunkedBodyBytes(raw: List[U8], startPos: I64) -> List[U8] ! String {
+fun DecodeChunkedBodyBytes(raw: List[U8], startPos: I64) -> List[U8] ! S3Error {
 	let out: List[U8] = []
 	var pos = startPos
 	let n = raw.Len()
 	for pos < n {
 		let crlf = FindCrlfBytes(raw, pos)
 		if crlf < 0 {
-			return .Err("s3: malformed chunked transfer-encoding (missing CRLF)")
+			return .Err(S3Error.New(.Protocol, "malformed chunked transfer-encoding (missing CRLF)"))
 		}
 		var sizeHex = SliceBytesToString(raw, pos, crlf)
 		let semi = FindSubstringFrom(sizeHex, ";", 0)
@@ -157,11 +157,13 @@ fun DecodeChunkedBodyBytes(raw: List[U8], startPos: I64) -> List[U8] ! String {
 		}
 		let chunkSize = match ParseHexI64(TrimSpaces(sizeHex)) {
 			.Some(sz) => sz
-			.None => return .Err("s3: invalid chunk size in chunked response")
+			.None => return .Err(S3Error.New(.Protocol, "invalid chunk size in chunked response"))
 		}
 		pos = crlf + 2
 		if chunkSize == 0 { break }
-		if pos + chunkSize > n { return .Err("s3: truncated chunk payload") }
+		if pos + chunkSize > n {
+			return .Err(S3Error.New(.Protocol, "truncated chunk payload"))
+		}
 		out.AppendSlice(raw.AsSlice()[pos..pos + chunkSize])
 		pos += chunkSize
 		if pos + 2 <= n && raw[pos] == b'\r' && raw[pos + 1] == b'\n' {
@@ -171,7 +173,7 @@ fun DecodeChunkedBodyBytes(raw: List[U8], startPos: I64) -> List[U8] ! String {
 	.Ok(out)
 }
 
-fun DecodeChunkedBody(raw: String) -> String ! String {
+fun DecodeChunkedBody(raw: String) -> String ! S3Error {
 	let bytes = try DecodeChunkedBodyBytes(StringToBytes(raw), 0)
 	.Ok(BytesToString(bytes))
 }
@@ -215,11 +217,11 @@ fun TrySendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> SendAttempt {
 }
 
 /// Writes all of `data` to `conn` via `io.WriteAll` or returns the underlying socket error.
-fun SendAllTcp(conn: net.TcpStream, data: String) -> Unit ! String {
+fun SendAllTcp(conn: net.TcpStream, data: String) -> Unit ! S3Error {
 	var c = conn
 	match io.WriteAll[net.TcpStream](var c, data.Bytes()) {
 		.Ok(_) => .Ok(.())
-		.Err(e) => .Err(e.ToString())
+		.Err(e) => .Err(ClassifyTransportError(e.ToString(), false))
 	}
 }
 
@@ -230,11 +232,11 @@ fun SafeToRetryAfterReuse(method: String) -> Bool {
 }
 
 /// Writes all raw bytes via `io.WriteAll` over a zero-copy slice view or returns the underlying socket error.
-fun SendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> Unit ! String {
+fun SendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> Unit ! S3Error {
 	var c = conn
 	match io.WriteAll[net.TcpStream](var c, data.AsSlice()) {
 		.Ok(_) => .Ok(.())
-		.Err(e) => .Err(e.ToString())
+		.Err(e) => .Err(ClassifyTransportError(e.ToString(), false))
 	}
 }
 
@@ -297,7 +299,7 @@ fun ParseContentLengthDigits(raw: String) -> ?I64 {
 
 /// Validates all Content-Length header lines in a raw response head (including duplicates).
 /// Returns -1 when no Content-Length header is present, otherwise the validated value.
-fun ValidateResponseContentLength(headStr: String) -> I64 ! String {
+fun ValidateResponseContentLength(headStr: String) -> I64 ! S3Error {
 	let n = headStr.Len()
 	var pos: I64 = 0
 	for pos < n && headStr.ByteAt(pos) != b'\n' {
@@ -330,15 +332,15 @@ fun ValidateResponseContentLength(headStr: String) -> I64 ! String {
 					let partEnd = if comma >= 0 { comma } else { rawValue.Len() }
 					let part = TrimSpaces(rawValue[partStart..partEnd])
 					if part.Len() > 0 && part.ByteAt(0) == b'-' {
-						return .Err("s3: negative Content-Length in response: \"" + rawValue + "\"")
+						return .Err(S3Error.New(.Protocol, "negative Content-Length in response: \"" + rawValue + "\""))
 					}
 					let parsed = match ParseContentLengthDigits(part) {
 						.Some(v) => v
-						.None => return .Err("s3: invalid Content-Length in response: \"" + rawValue + "\"")
+						.None => return .Err(S3Error.New(.Protocol, "invalid Content-Length in response: \"" + rawValue + "\""))
 					}
 					if found {
 						if parsed != cl {
-							return .Err("s3: conflicting duplicate Content-Length headers in response (" + cl.ToString() + " vs " + parsed.ToString() + ")")
+							return .Err(S3Error.New(.Protocol, "conflicting duplicate Content-Length headers in response (" + cl.ToString() + " vs " + parsed.ToString() + ")"))
 						}
 					} else {
 						found = true
@@ -355,7 +357,7 @@ fun ValidateResponseContentLength(headStr: String) -> I64 ! String {
 }
 
 /// Parses an HTTP/1.1 status line and header block once (without touching any body bytes).
-fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String], Map[String, String], I64) ! String {
+fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String], Map[String, String], I64) ! S3Error {
 	let contentLength = try ValidateResponseContentLength(headStr)
 	let n = headStr.Len()
 	var pos: I64 = 0
@@ -368,25 +370,27 @@ fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String
 	}
 	let statusLine = headStr[0..statusEnd]
 	if statusLine.Len() < 12 || !statusLine.StartsWith("HTTP/1.") {
-		return .Err("s3: invalid HTTP status line")
+		return .Err(S3Error.New(.Protocol, "invalid HTTP status line"))
 	}
 	let minor = statusLine.ByteAt(7)
 	if minor != b'1' && minor != b'0' || statusLine.ByteAt(8) != b' ' {
-		return .Err("s3: invalid HTTP version in status line")
+		return .Err(S3Error.New(.Protocol, "invalid HTTP version in status line"))
 	}
 	let d0 = statusLine.ByteAt(9)
 	let d1 = statusLine.ByteAt(10)
 	let d2 = statusLine.ByteAt(11)
 	if d0 < b'0' || d0 > b'9' || d1 < b'0' || d1 > b'9' || d2 < b'0' || d2 > b'9' {
-		return .Err("s3: invalid HTTP status code")
+		return .Err(S3Error.New(.Protocol, "invalid HTTP status code"))
 	}
 	let status = (d0 - b'0') as I64 * 100 + (d1 - b'0') as I64 * 10 + (d2 - b'0') as I64
 	if status < 100 || status > 599 {
-		return .Err("s3: HTTP status code out of range")
+		return .Err(S3Error.New(.Protocol, "HTTP status code out of range"))
 	}
 	var statusText = ""
 	if statusLine.Len() > 12 {
-		if statusLine.ByteAt(12) != b' ' { return .Err("s3: invalid HTTP status line") }
+		if statusLine.ByteAt(12) != b' ' {
+			return .Err(S3Error.New(.Protocol, "invalid HTTP status line"))
+		}
 		statusText = statusLine[13..statusLine.Len()]
 	}
 	if pos < n {
@@ -407,7 +411,9 @@ fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String
 		pos = if lineEnd < n { lineEnd + 1 } else { n }
 		if line.Len() == 0 { continue }
 		let colon = FindSubstringFrom(line, ":", 0)
-		if colon <= 0 { return .Err("s3: malformed HTTP response header") }
+		if colon <= 0 {
+			return .Err(S3Error.New(.Protocol, "malformed HTTP response header"))
+		}
 		let name = TrimSpaces(line[0..colon])
 		let val = TrimSpaces(line[colon + 1..line.Len()])
 		headers.Set(name, val)

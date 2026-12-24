@@ -15,7 +15,7 @@ Pure-Lin S3-compatible object storage client with built-in AWS Signature Version
 
 ```toml
 [dependencies]
-"lin-community/s3" = "0.2.0"
+"lin-community/s3" = "0.3.0"
 ```
 
 ```bash
@@ -35,7 +35,7 @@ pub fun Main() -> I64 {
 	let client = s3.S3Client.New(cfg)
 
 	if let .Err(e) = client.CreateBucket("demo") {
-		Println("create bucket: " + e)
+		Println("create bucket: " + e.ToString())
 	}
 
 	if let .Ok(put) = client.PutObject("demo", "hello.txt", "Hello from Lin!", "text/plain") {
@@ -48,7 +48,7 @@ pub fun Main() -> I64 {
 
 	if let .Ok(list) = client.ListObjectsV2("demo", "", "/", 100, "") {
 		for item in list.contents {
-			Println(item.key + " (" + I64ToString(item.size) + " bytes)")
+			Println(item.key + " (" + item.size.ToString() + " bytes)")
 		}
 	}
 
@@ -64,7 +64,8 @@ pub fun Main() -> I64 {
 - **HTTPS over pure-Lin TLS**: `https://` requests (AWS S3, Cloudflare R2, Aliyun OSS, and other TLS endpoints) are sent through the pure-Lin `lin-community/tls` HTTP/1.1 client using TLS 1.3, with no external binary or subprocess. Plain `http://` endpoints use the built-in `std.net` v2 client (`net.Resolve` + `ConnectWith` with connect timeout/`TCP_NODELAY`, `io.WriteAll` over `Slice[U8]`, `tcp.Read` append buffers, IPv4/IPv6) with optional keep-alive connection pooling.
 - **Certificate verification and custom CAs**: server certificates and hostnames are verified by default. Provide a PEM-encoded custom root CA bundle with `S3Config.WithRootCaPem(pem)` or `S3Client.WithRootCaPem(pem)`; invalid or untrusted certificates are rejected.
 - **Timeouts**: configure socket and TLS read/write timeouts per client with `S3Client.WithTimeoutMs(timeoutMs)` (default 15000 ms).
-- **Bounded responses**: both HTTP and HTTPS transports enforce a 64 KiB response header limit and a 64 MiB response body limit with bounded reads; oversized, malformed, or truncated responses return an explicit error.
+- **Bounded responses**: both HTTP and HTTPS transports enforce a 64 KiB response header limit and a 64 MiB response body limit with bounded reads; oversized, malformed, or truncated responses return a structured `S3Error` (`S3ErrorKind`).
+- **Structured errors (`0.3.0`)**: all fallible public APIs return `T ! S3Error` where `S3Error` carries `kind: S3ErrorKind` (`InvalidInput`, `InvalidConfig`, `Protocol`, `Parse`, `LimitExceeded`, `Timeout`, `Io`, `Tls`, `Service`, `Internal`), `message`, and (for S3 HTTP/XML `<Error>` responses) `statusCode`, `code`, `resource`, `requestId`, and `hostId`. Both `S3ErrorKind` and `S3Error` implement `Eq` and `ToString`.
 
 ## Known Limitations
 

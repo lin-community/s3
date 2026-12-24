@@ -44,7 +44,7 @@ fun TestAwsSigV4OfficialVectors(t: ^testing.Test) {
 	}) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -79,7 +79,7 @@ fun TestAwsSigV4OfficialVectors(t: ^testing.Test) {
 	}) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -106,7 +106,7 @@ fun TestAwsSigV4OfficialVectors(t: ^testing.Test) {
 	}) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -130,7 +130,7 @@ fun TestAwsSigV4OfficialVectors(t: ^testing.Test) {
 	}) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -141,7 +141,7 @@ fun TestAwsSigV4OfficialVectors(t: ^testing.Test) {
 	let presigned = match PresignGetAt(cfg, "examplebucket", "test.txt", 86400, AWS_TEST_DATE) {
 		.Ok(u) => u
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -233,7 +233,7 @@ fun TestPresignPutSessionTokenAndCalendar(t: ^testing.Test) {
 	let putUrl = match PresignPutAt(minioCfg, "uploads", "dir/my file.bin", 3600, "20260401T120000Z") {
 		.Ok(u) => u
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -274,7 +274,7 @@ fun TestPresignPutSessionTokenAndCalendar(t: ^testing.Test) {
 	}) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -290,7 +290,7 @@ fun TestEndpointRoutingPathStyleVsVirtualHosted(t: ^testing.Test) {
 	let tAws = match ResolveRequestTarget(awsCfg, "my-bucket", "folder/a b.txt") {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -306,7 +306,7 @@ fun TestEndpointRoutingPathStyleVsVirtualHosted(t: ^testing.Test) {
 	let tMinio = match ResolveRequestTarget(minioCfg, "assets", "/img/logo.png") {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -323,7 +323,7 @@ fun TestEndpointRoutingPathStyleVsVirtualHosted(t: ^testing.Test) {
 	let tR2 = match ResolveRequestTarget(r2Cfg, "media", "clip.mp4") {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -334,7 +334,7 @@ fun TestEndpointRoutingPathStyleVsVirtualHosted(t: ^testing.Test) {
 	let tOss = match ResolveRequestTarget(ossCfg, "data-lake", "2026/report.csv") {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -353,7 +353,7 @@ fun TestEndpointRoutingPathStyleVsVirtualHosted(t: ^testing.Test) {
 	let tV6 = match ResolveRequestTarget(v6Cfg, "photos", "2026/a b.txt") {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail("IPv6 endpoint failed: " + e)
+			t.Fail("IPv6 endpoint failed: " + e.ToString())
 			return
 		}
 	}
@@ -391,7 +391,7 @@ fun TestXmlListObjectsV2AndErrorParsing(t: ^testing.Test) {
 	let res = match ParseListObjectsV2Xml(listXml) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -422,7 +422,7 @@ fun TestXmlListObjectsV2AndErrorParsing(t: ^testing.Test) {
 	let reorderedRes = match ParseListObjectsV2Xml(reorderedXml) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -437,7 +437,7 @@ fun TestXmlListObjectsV2AndErrorParsing(t: ^testing.Test) {
 	let emptyRes = match ParseListObjectsV2Xml(emptyXml) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -452,7 +452,7 @@ fun TestXmlListObjectsV2AndErrorParsing(t: ^testing.Test) {
 	let s3Err = match ParseErrorXml(errXml, 404) {
 		.Ok(e) => e
 		.Err(msg) => {
-			t.Fail(msg)
+			t.Fail(msg.ToString())
 			return
 		}
 	}
@@ -575,13 +575,13 @@ fun TestS3ClientLoopbackMockServer(t: ^testing.Test) {
 
 	// 1. CreateBucket
 	if let .Err(e) = client.CreateBucket("photos") {
-		t.Fail("CreateBucket failed: " + e)
+		t.Fail("CreateBucket failed: " + e.ToString())
 	}
 
 	// 2. PutObject
 	match client.PutObject("photos", "2026/hello world.txt", "Hello Lin S3!", "text/plain") {
 		.Ok(out) => t.Equal(out.etag, "\"etag-hello-1\"")
-		.Err(e) => t.Fail("PutObject failed: " + e)
+		.Err(e) => t.Fail("PutObject failed: " + e.ToString())
 	}
 
 	// 3. HeadObject
@@ -592,7 +592,7 @@ fun TestS3ClientLoopbackMockServer(t: ^testing.Test) {
 			t.Equal(meta.etag, "\"etag-hello-1\"")
 			t.Equal(meta.lastModified, "Wed, 01 Apr 2026 00:00:00 GMT")
 		}
-		.Err(e) => t.Fail("HeadObject failed: " + e)
+		.Err(e) => t.Fail("HeadObject failed: " + e.ToString())
 	}
 
 	// 4. GetObject
@@ -603,7 +603,7 @@ fun TestS3ClientLoopbackMockServer(t: ^testing.Test) {
 			t.Equal(obj.etag, "\"etag-hello-1\"")
 			t.Equal(obj.contentLength, 13)
 		}
-		.Err(e) => t.Fail("GetObject failed: " + e)
+		.Err(e) => t.Fail("GetObject failed: " + e.ToString())
 	}
 
 	// 5. ListObjectsV2
@@ -616,26 +616,26 @@ fun TestS3ClientLoopbackMockServer(t: ^testing.Test) {
 			t.Equal(list.commonPrefixes.Len(), 1)
 			t.Equal(list.commonPrefixes[0], "2026/raw/")
 		}
-		.Err(e) => t.Fail("ListObjectsV2 failed: " + e)
+		.Err(e) => t.Fail("ListObjectsV2 failed: " + e.ToString())
 	}
 
 	// 6. GetObject missing -> S3 XML 404 NoSuchKey error
 	match client.GetObject("photos", "missing.txt") {
 		.Ok(_) => t.Fail("expected 404 NoSuchKey error")
 		.Err(msg) => {
-			t.Assert(msg.Contains("NoSuchKey"), "expected NoSuchKey in error: " + msg)
-			t.Assert(msg.Contains("REQ-404"), "expected RequestId in error: " + msg)
+			t.Assert(msg.ToString().Contains("NoSuchKey"), "expected NoSuchKey in error: " + msg.ToString())
+			t.Assert(msg.ToString().Contains("REQ-404"), "expected RequestId in error: " + msg.ToString())
 		}
 	}
 
 	// 7. DeleteObject
 	if let .Err(e) = client.DeleteObject("photos", "2026/hello world.txt") {
-		t.Fail("DeleteObject failed: " + e)
+		t.Fail("DeleteObject failed: " + e.ToString())
 	}
 
 	// 8. DeleteBucket
 	if let .Err(e) = client.DeleteBucket("photos") {
-		t.Fail("DeleteBucket failed: " + e)
+		t.Fail("DeleteBucket failed: " + e.ToString())
 	}
 
 	// 9. Live PresignGet & PresignPut using wall-clock NowAmzDate()
@@ -645,20 +645,20 @@ fun TestS3ClientLoopbackMockServer(t: ^testing.Test) {
 			t.Assert(u.Contains("X-Amz-Expires=300"), "live presign GET expires mismatch")
 			t.Assert(u.Contains("&X-Amz-Signature="), "live presign GET signature missing")
 		}
-		.Err(e) => t.Fail("PresignGet failed: " + e)
+		.Err(e) => t.Fail("PresignGet failed: " + e.ToString())
 	}
 	match client.PresignPut("photos", "upload.bin", 600) {
 		.Ok(u) => {
 			t.Assert(u.Contains("/photos/upload.bin?"), "live presign PUT path mismatch: " + u)
 			t.Assert(u.Contains("X-Amz-Expires=600"), "live presign PUT expires mismatch")
 		}
-		.Err(e) => t.Fail("PresignPut failed: " + e)
+		.Err(e) => t.Fail("PresignPut failed: " + e.ToString())
 	}
 
 	// 10. Chunked transfer-encoding decoder sanity check
 	match DecodeChunkedBody("5\r\nHello\r\n8\r\n Lin S3!\r\n0\r\n\r\n") {
 		.Ok(s) => t.Equal(s, "Hello Lin S3!")
-		.Err(e) => t.Fail("DecodeChunkedBody failed: " + e)
+		.Err(e) => t.Fail("DecodeChunkedBody failed: " + e.ToString())
 	}
 
 	client.Close()
@@ -808,7 +808,7 @@ fun TestS3BinaryObjectRoundtripAndKeepAliveReuse(t: ^testing.Test) {
 	// 1. PUT binary bytes
 	match client.PutObjectBytes("bin", "blob.dat", binPayload, "application/octet-stream") {
 		.Ok(putRes) => t.Equal(putRes.etag, "\"bin-etag-1\"")
-		.Err(e) => t.Fail("PutObjectBytes failed: " + e)
+		.Err(e) => t.Fail("PutObjectBytes failed: " + e.ToString())
 	}
 
 	// 2. GET binary bytes over the SAME keep-alive connection (Content-Length framing)
@@ -820,7 +820,7 @@ fun TestS3BinaryObjectRoundtripAndKeepAliveReuse(t: ^testing.Test) {
 			t.Equal(got.body[0], 0 as U8)
 			t.Equal(got.body[255], 255 as U8)
 		}
-		.Err(e) => t.Fail("GetObjectBytes failed: " + e)
+		.Err(e) => t.Fail("GetObjectBytes failed: " + e.ToString())
 	}
 
 	// 3. GET binary bytes over the SAME keep-alive connection (chunked framing containing literal "\r\n0\r\n\r\n")
@@ -829,7 +829,7 @@ fun TestS3BinaryObjectRoundtripAndKeepAliveReuse(t: ^testing.Test) {
 			t.Equal(got.body.Len(), expectedLen)
 			t.Equal(Sha256HexBytes(got.body), expectedSha)
 		}
-		.Err(e) => t.Fail("GetObjectBytes chunked failed: " + e)
+		.Err(e) => t.Fail("GetObjectBytes chunked failed: " + e.ToString())
 	}
 
 	client.Close()
@@ -1047,7 +1047,7 @@ fun TestLoopbackTlsHttpsEndToEndWithCustomCa(t: ^testing.Test) {
 
 	match client.PutObjectBytes("bkt", "obj.bin", sendBytes, "application/octet-stream") {
 		.Ok(out) => t.Equal(out.etag, "\"tls-etag-1\"")
-		.Err(e) => t.Fail("loopback TLS PutObjectBytes failed: " + e)
+		.Err(e) => t.Fail("loopback TLS PutObjectBytes failed: " + e.ToString())
 	}
 	match client.GetObjectBytes("bkt", "obj.bin") {
 		.Ok(got) => {
@@ -1062,7 +1062,7 @@ fun TestLoopbackTlsHttpsEndToEndWithCustomCa(t: ^testing.Test) {
 				gi += 1
 			}
 		}
-		.Err(e) => t.Fail("loopback TLS GetObjectBytes failed: " + e)
+		.Err(e) => t.Fail("loopback TLS GetObjectBytes failed: " + e.ToString())
 	}
 	match client.HeadObject("bkt", "obj.bin") {
 		.Ok(meta) => {
@@ -1071,7 +1071,7 @@ fun TestLoopbackTlsHttpsEndToEndWithCustomCa(t: ^testing.Test) {
 			t.Equal(meta.contentLength, sendBytes.Len())
 			t.Equal(meta.lastModified, "Wed, 01 Apr 2026 00:00:00 GMT")
 		}
-		.Err(e) => t.Fail("loopback TLS HeadObject failed: " + e)
+		.Err(e) => t.Fail("loopback TLS HeadObject failed: " + e.ToString())
 	}
 
 	client.Close()
@@ -1124,8 +1124,8 @@ fun TestLoopbackTlsHttpsRejectsUntrustedCertificate(t: ^testing.Test) {
 	match client.GetObjectBytes("bkt", "obj.bin") {
 		.Ok(_) => t.Fail("expected untrusted TLS certificate to be rejected")
 		.Err(e) => {
-			t.Assert(e.Contains("HTTPS request failed"), "expected TLS error mapped to s3 error, got: " + e)
-			t.Assert(e.Contains("certificate") || e.Contains("verify") || e.Contains("tls:"), "expected certificate verification failure, got: " + e)
+			t.Assert(e.ToString().Contains("HTTPS request failed"), "expected TLS error mapped to s3 error, got: " + e.ToString())
+			t.Assert(e.ToString().Contains("certificate") || e.ToString().Contains("verify") || e.ToString().Contains("tls:"), "expected certificate verification failure, got: " + e.ToString())
 		}
 	}
 	let ok = srvTask.Join()
@@ -1137,7 +1137,7 @@ fun TestLoopbackTlsHttpsRejectsUntrustedCertificate(t: ^testing.Test) {
 	let badClient = S3Client.New(badCaCfg).WithTimeoutMs(500)
 	match badClient.GetObjectBytes("bkt", "obj.bin") {
 		.Ok(_) => t.Fail("expected invalid root CA PEM to fail")
-		.Err(e) => t.Assert(e.Contains("root CA PEM"), "expected invalid root CA error, got: " + e)
+		.Err(e) => t.Assert(e.ToString().Contains("root CA PEM"), "expected invalid root CA error, got: " + e.ToString())
 	}
 }
 
@@ -1183,17 +1183,17 @@ fun TestBucketNameValidationRejectsInjectionAndInvalidNames(t: ^testing.Test) {
 		match ValidateBucketName(bad) {
 			.Ok(_) => t.Fail("expected invalid bucket rejection at index " + bi.ToString())
 			.Err(e) => {
-				t.Assert(e.Contains("InvalidInput"), "expected InvalidInput bucket error, got: " + e)
-				t.Assert(e.Contains("bucket"), "expected bucket error context, got: " + e)
+				t.Assert(e.ToString().Contains("InvalidInput"), "expected InvalidInput bucket error, got: " + e.ToString())
+				t.Assert(e.ToString().Contains("bucket"), "expected bucket error context, got: " + e.ToString())
 			}
 		}
 		match ResolveRequestTarget(cfg, bad, "obj") {
 			.Ok(_) => t.Fail("ResolveRequestTarget accepted invalid bucket at index " + bi.ToString())
-			.Err(e) => t.Assert(e.Contains("InvalidInput"), "expected InvalidInput from ResolveRequestTarget, got: " + e)
+			.Err(e) => t.Assert(e.ToString().Contains("InvalidInput"), "expected InvalidInput from ResolveRequestTarget, got: " + e.ToString())
 		}
 		match PresignGetAt(cfg, bad, "obj", 60, AWS_TEST_DATE) {
 			.Ok(_) => t.Fail("PresignGetAt accepted invalid bucket at index " + bi.ToString())
-			.Err(e) => t.Assert(e.Contains("InvalidInput"), "expected InvalidInput from PresignGetAt, got: " + e)
+			.Err(e) => t.Assert(e.ToString().Contains("InvalidInput"), "expected InvalidInput from PresignGetAt, got: " + e.ToString())
 		}
 		bi += 1
 	}
@@ -1211,11 +1211,11 @@ fun TestBucketNameValidationRejectsInjectionAndInvalidNames(t: ^testing.Test) {
 		let good = valid[vi]
 		match ValidateBucketName(good) {
 			.Ok(_) => {}
-			.Err(e) => t.Fail("valid bucket rejected (" + good + "): " + e)
+			.Err(e) => t.Fail("valid bucket rejected (" + good + "): " + e.ToString())
 		}
 		match ResolveRequestTarget(cfg, good, "obj") {
 			.Ok(_) => {}
-			.Err(e) => t.Fail("valid bucket target failed (" + good + "): " + e)
+			.Err(e) => t.Fail("valid bucket target failed (" + good + "): " + e.ToString())
 		}
 		vi += 1
 	}
@@ -1225,8 +1225,8 @@ fun TestBucketNameValidationRejectsInjectionAndInvalidNames(t: ^testing.Test) {
 	match client.GetObjectBytes("bucket/evil", "obj") {
 		.Ok(_) => t.Fail("expected invalid bucket client request to fail")
 		.Err(e) => {
-			t.Assert(e.Contains("InvalidInput"), "expected InvalidInput before transport, got: " + e)
-			t.Assert(!e.Contains("connect") && !e.Contains("recv"), "bucket validation must precede network I/O, got: " + e)
+			t.Assert(e.ToString().Contains("InvalidInput"), "expected InvalidInput before transport, got: " + e.ToString())
+			t.Assert(!e.ToString().Contains("connect") && !e.ToString().Contains("recv"), "bucket validation must precede network I/O, got: " + e.ToString())
 		}
 	}
 }
@@ -1240,7 +1240,7 @@ fun TestRequestHeaderValidationRejectsCrlfAndNul(t: ^testing.Test) {
 	valid.Set("Host", "examplebucket.s3.amazonaws.com")
 	match ValidateRequestHeaders(valid) {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("valid headers rejected: " + e)
+		.Err(e) => t.Fail("valid headers rejected: " + e.ToString())
 	}
 
 	let badNames: List[String] = ["X-Bad\r\nInjected", "X-Bad\n", "X-Bad\r", "X-Bad\0", "X Bad", "", "X:Bad"]
@@ -1251,8 +1251,8 @@ fun TestRequestHeaderValidationRejectsCrlfAndNul(t: ^testing.Test) {
 		match ValidateRequestHeaders(h) {
 			.Ok(_) => t.Fail("expected invalid header name rejection at index " + ni.ToString())
 			.Err(e) => {
-				t.Assert(e.Contains("InvalidInput"), "expected InvalidInput header name error, got: " + e)
-				t.Assert(e.Contains("header"), "expected header context, got: " + e)
+				t.Assert(e.ToString().Contains("InvalidInput"), "expected InvalidInput header name error, got: " + e.ToString())
+				t.Assert(e.ToString().Contains("header"), "expected header context, got: " + e.ToString())
 			}
 		}
 		ni += 1
@@ -1266,9 +1266,9 @@ fun TestRequestHeaderValidationRejectsCrlfAndNul(t: ^testing.Test) {
 		match ValidateRequestHeaders(h) {
 			.Ok(_) => t.Fail("expected invalid header value rejection at index " + vi.ToString())
 			.Err(e) => {
-				t.Assert(e.Contains("InvalidInput"), "expected InvalidInput header value error, got: " + e)
-				t.Assert(e.Contains("header"), "expected header context, got: " + e)
-				t.Assert(e.Contains("CRLF/NUL"), "expected CRLF/NUL error details, got: " + e)
+				t.Assert(e.ToString().Contains("InvalidInput"), "expected InvalidInput header value error, got: " + e.ToString())
+				t.Assert(e.ToString().Contains("header"), "expected header context, got: " + e.ToString())
+				t.Assert(e.ToString().Contains("CRLF/NUL"), "expected CRLF/NUL error details, got: " + e.ToString())
 			}
 		}
 		vi += 1
@@ -1282,22 +1282,22 @@ fun TestRequestHeaderValidationRejectsCrlfAndNul(t: ^testing.Test) {
 	match client.DoSignedRequest("GET", "bkt", "obj", emptyQ, badHdr, "") {
 		.Ok(_) => t.Fail("expected CRLF header value to be rejected")
 		.Err(e) => {
-			t.Assert(e.Contains("InvalidInput"), "expected InvalidInput before signing/transport, got: " + e)
-			t.Assert(!e.Contains("connect") && !e.Contains("recv"), "header validation must precede network I/O, got: " + e)
+			t.Assert(e.ToString().Contains("InvalidInput"), "expected InvalidInput before signing/transport, got: " + e.ToString())
+			t.Assert(!e.ToString().Contains("connect") && !e.ToString().Contains("recv"), "header validation must precede network I/O, got: " + e.ToString())
 		}
 	}
 	let badNameHdr: Map[String, String] = [:]
 	badNameHdr.Set("X-Bad\r\nInjected", "value")
 	match client.DoSignedRequest("GET", "bkt", "obj", emptyQ, badNameHdr, "") {
 		.Ok(_) => t.Fail("expected CRLF header name to be rejected")
-		.Err(e) => t.Assert(e.Contains("InvalidInput"), "expected InvalidInput header name error, got: " + e)
+		.Err(e) => t.Assert(e.ToString().Contains("InvalidInput"), "expected InvalidInput header name error, got: " + e.ToString())
 	}
 
 	// Endpoint-supplied Host header injection is also rejected.
 	let injectedHostCfg = S3Config.Minio("http://127.0.0.1\r\nX-Evil", "ak", "sk")
 	match S3Client.New(injectedHostCfg).WithTimeoutMs(200).GetObjectBytes("bkt", "obj") {
 		.Ok(_) => t.Fail("expected CRLF in endpoint host to be rejected")
-		.Err(e) => t.Assert(e.Contains("InvalidInput") && e.Contains("header"), "expected header validation failure, got: " + e)
+		.Err(e) => t.Assert(e.ToString().Contains("InvalidInput") && e.ToString().Contains("header"), "expected header validation failure, got: " + e.ToString())
 	}
 }
 
@@ -1330,17 +1330,17 @@ fun TestHttpMethodValidationRejectsInvalidAndAcceptsCustom(t: ^testing.Test) {
 		match client.DoSignedRequest(bad, "bkt", "obj", emptyQ, emptyH, "") {
 			.Ok(_) => t.Fail("expected invalid HTTP method rejection at index " + bi.ToString())
 			.Err(e) => {
-				t.Assert(e.Contains("InvalidInput"), "expected InvalidInput method error, got: " + e)
-				t.Assert(e.Contains("method"), "expected method context, got: " + e)
-				t.Assert(!e.Contains("connect") && !e.Contains("recv"), "method validation must precede network I/O, got: " + e)
+				t.Assert(e.ToString().Contains("InvalidInput"), "expected InvalidInput method error, got: " + e.ToString())
+				t.Assert(e.ToString().Contains("method"), "expected method context, got: " + e.ToString())
+				t.Assert(!e.ToString().Contains("connect") && !e.ToString().Contains("recv"), "method validation must precede network I/O, got: " + e.ToString())
 			}
 		}
 		match client.DoSignedRequestRaw(bad, "bkt", "obj", emptyQ, emptyH, emptyB, .Some("")) {
 			.Ok(_) => t.Fail("expected raw invalid HTTP method rejection at index " + bi.ToString())
 			.Err(e) => {
-				t.Assert(e.Contains("InvalidInput"), "expected raw InvalidInput method error, got: " + e)
-				t.Assert(e.Contains("method"), "expected raw method context, got: " + e)
-				t.Assert(!e.Contains("connect") && !e.Contains("recv"), "raw method validation must precede network I/O, got: " + e)
+				t.Assert(e.ToString().Contains("InvalidInput"), "expected raw InvalidInput method error, got: " + e.ToString())
+				t.Assert(e.ToString().Contains("method"), "expected raw method context, got: " + e.ToString())
+				t.Assert(!e.ToString().Contains("connect") && !e.ToString().Contains("recv"), "raw method validation must precede network I/O, got: " + e.ToString())
 			}
 		}
 		bi += 1
@@ -1391,7 +1391,7 @@ fun TestHttpMethodValidationRejectsInvalidAndAcceptsCustom(t: ^testing.Test) {
 		let body = if m == "PUT" || m == "POST" || m == "PATCH" { "payload" } else { "" }
 		match liveClient.DoSignedRequest(m, "bkt", "obj", emptyQ, emptyH, body) {
 			.Ok(resp) => t.Equal(resp.status, 200)
-			.Err(e) => t.Fail("valid method rejected (" + m + "): " + e)
+			.Err(e) => t.Fail("valid method rejected (" + m + "): " + e.ToString())
 		}
 		mi += 1
 	}
@@ -1470,9 +1470,9 @@ fun TestPlainHttpResponseBoundsRejectOversizedHeaderAndBody(t: ^testing.Test) {
 			.Ok(_) => t.Fail("expected oversized HTTP response rejection at index " + ri.ToString())
 			.Err(e) => {
 				if ri < 2 {
-					t.Assert(e.Contains("64 KiB") && e.Contains("header"), "expected 64 KiB header error, got: " + e)
+					t.Assert(e.ToString().Contains("64 KiB") && e.ToString().Contains("header"), "expected 64 KiB header error, got: " + e.ToString())
 				} else {
-					t.Assert(e.Contains("64 MiB") && e.Contains("body"), "expected 64 MiB body error, got: " + e)
+					t.Assert(e.ToString().Contains("64 MiB") && e.ToString().Contains("body"), "expected 64 MiB body error, got: " + e.ToString())
 				}
 			}
 		}
@@ -1480,7 +1480,7 @@ fun TestPlainHttpResponseBoundsRejectOversizedHeaderAndBody(t: ^testing.Test) {
 	}
 	match client.GetObjectBytes("bkt", "normal") {
 		.Ok(out) => t.Equal(BytesToString(out.body), "hello")
-		.Err(e) => t.Fail("expected normal HTTP response to succeed, got: " + e)
+		.Err(e) => t.Fail("expected normal HTTP response to succeed, got: " + e.ToString())
 	}
 	client.Close()
 	let accepted = srvTask.Join()
@@ -1501,7 +1501,7 @@ fun TestS3ClientStructLiteralDefaults(t: ^testing.Test) {
 	t.Equal(cfgWithCa.rootCaPem, "PEM-CONTENT")
 	match client.PresignGet("bkt", "key.txt", 60) {
 		.Ok(signedUrl) => t.Assert(signedUrl.Contains("X-Amz-Signature="), "expected presigned URL from literal-built client")
-		.Err(e) => t.Fail("PresignGet failed: " + e)
+		.Err(e) => t.Fail("PresignGet failed: " + e.ToString())
 	}
 }
 
@@ -1553,14 +1553,14 @@ fun TestS3TruncatedResponsesReturnError(t: ^testing.Test) {
 	match client.GetObjectBytes("bkt", "short.bin") {
 		.Ok(_) => t.Fail("expected truncated Content-Length response to fail")
 		.Err(e) => {
-			t.Assert(e.Contains("truncated"), "expected truncated error, got: " + e)
-			t.Assert(e.Contains("20"), "expected expected Content-Length in error, got: " + e)
-			t.Assert(e.Contains("5"), "expected received length in error, got: " + e)
+			t.Assert(e.ToString().Contains("truncated"), "expected truncated error, got: " + e.ToString())
+			t.Assert(e.ToString().Contains("20"), "expected expected Content-Length in error, got: " + e.ToString())
+			t.Assert(e.ToString().Contains("5"), "expected received length in error, got: " + e.ToString())
 		}
 	}
 	match client.GetObjectBytes("bkt", "chunked.bin") {
 		.Ok(_) => t.Fail("expected truncated chunked response to fail")
-		.Err(e) => t.Assert(e.Contains("truncated"), "expected truncated chunked error, got: " + e)
+		.Err(e) => t.Assert(e.ToString().Contains("truncated"), "expected truncated chunked error, got: " + e.ToString())
 	}
 	client.Close()
 	let accepted = srvTask.Join()
@@ -1741,12 +1741,12 @@ fun TestInvalidContentLengthResponsesRejected(t: ^testing.Test) {
 		match client.GetObjectBytes("bkt", "bad-" + bi.ToString()) {
 			.Ok(_) => t.Fail("expected invalid Content-Length response to fail: " + label)
 			.Err(e) => {
-				t.Assert(e.Contains("Content-Length"), "expected explicit Content-Length error, got: " + e)
+				t.Assert(e.ToString().Contains("Content-Length"), "expected explicit Content-Length error, got: " + e.ToString())
 				if bi == 1 {
-					t.Assert(e.Contains("negative"), "expected negative Content-Length error, got: " + e)
+					t.Assert(e.ToString().Contains("negative"), "expected negative Content-Length error, got: " + e.ToString())
 				}
 				if bi >= 4 {
-					t.Assert(e.Contains("conflicting") || e.Contains("invalid"), "expected duplicate/conflict error, got: " + e)
+					t.Assert(e.ToString().Contains("conflicting") || e.ToString().Contains("invalid"), "expected duplicate/conflict error, got: " + e.ToString())
 				}
 			}
 		}
@@ -1756,7 +1756,7 @@ fun TestInvalidContentLengthResponsesRejected(t: ^testing.Test) {
 	for gi < goodResponses.Len() {
 		match client.GetObjectBytes("bkt", "good-" + gi.ToString()) {
 			.Ok(out) => t.Equal(BytesToString(out.body), "hello")
-			.Err(e) => t.Fail("expected valid Content-Length response to succeed, got: " + e)
+			.Err(e) => t.Fail("expected valid Content-Length response to succeed, got: " + e.ToString())
 		}
 		gi += 1
 	}
@@ -1839,7 +1839,7 @@ fun VerifyReusedConnNonIdempotentNoReplay(t: ^testing.Test, method: String) -> B
 				t.Fail("seed GET failed with status " + resp.status.ToString())
 			}
 		}
-		.Err(e) => t.Fail("seed GET failed: " + e)
+		.Err(e) => t.Fail("seed GET failed: " + e.ToString())
 	}
 
 	let failed = if method == "POST" {
@@ -1939,11 +1939,11 @@ fun TestReusedConnReadFailureRetriesSafeGet(t: ^testing.Test) {
 				t.Fail("seed GET failed with status " + resp.status.ToString())
 			}
 		}
-		.Err(e) => t.Fail("seed GET failed: " + e)
+		.Err(e) => t.Fail("seed GET failed: " + e.ToString())
 	}
 	match client.GetObject("bkt", "obj.txt") {
 		.Ok(obj) => t.Equal(obj.body, "retried")
-		.Err(e) => t.Fail("expected safe GET retry on fresh connection to succeed, got: " + e)
+		.Err(e) => t.Fail("expected safe GET retry on fresh connection to succeed, got: " + e.ToString())
 	}
 	client.Close()
 	let accepted = srvTask.Join()
@@ -2022,20 +2022,20 @@ fun TestSendAllTcpStringAndBytesHelpers(t: ^testing.Test) {
 	}
 	match SendAllTcp(conn, "hello ") {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("SendAllTcp failed: " + e)
+		.Err(e) => t.Fail("SendAllTcp failed: " + e.ToString())
 	}
 	match SendAllTcpBytes(conn, smallBytes) {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("SendAllTcpBytes failed: " + e)
+		.Err(e) => t.Fail("SendAllTcpBytes failed: " + e.ToString())
 	}
 	match SendAllTcp(conn, "") {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("SendAllTcp empty failed: " + e)
+		.Err(e) => t.Fail("SendAllTcp empty failed: " + e.ToString())
 	}
 	let emptyBytes: List[U8] = []
 	match SendAllTcpBytes(conn, emptyBytes) {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("SendAllTcpBytes empty failed: " + e)
+		.Err(e) => t.Fail("SendAllTcpBytes empty failed: " + e.ToString())
 	}
 	let strAttempt = TrySendAllTcp(conn, "try-string")
 	t.Equal(strAttempt.err, "")
@@ -2180,7 +2180,7 @@ fun TestConcurrentKeepAlivePoolReuseStress(t: ^testing.Test) {
 					.Err(e) => {
 						firstError.With((msg) => {
 							if *msg == "" {
-								*msg = "request failed for " + key + ": " + e
+								*msg = "request failed for " + key + ": " + e.ToString()
 							}
 						})
 					}
@@ -2267,7 +2267,7 @@ fun TestIpv6LoopbackClientRequestAndHostHeader(t: ^testing.Test) {
 			t.Equal(out.body.Len(), 5)
 			t.Equal(BytesToString(out.body), "v6-ok")
 		}
-		.Err(e) => t.Fail("IPv6 loopback GetObjectBytes failed: " + e)
+		.Err(e) => t.Fail("IPv6 loopback GetObjectBytes failed: " + e.ToString())
 	}
 	client.Close()
 	let srvRes = srvTask.Join()
@@ -2410,4 +2410,50 @@ fun BenchS3PlainRequestWireHeadBuild(b: ^testing.Bench) {
 		let head = BuildPlainHttpHeadWire("PUT", "/photos/2026/hello%20world.txt?list-type=2", hdrs, 131072, true)
 		b.Keep(head.Len())
 	})
+}
+
+@Test
+fun TestS3ErrorStructuredKinds(t: ^testing.Test) {
+	let e1 = S3Error.New(.InvalidInput, "bad bucket")
+	let e2 = S3Error.New(.InvalidInput, "bad bucket")
+	let e3 = S3Error.New(.InvalidConfig, "bad endpoint")
+	t.Assert(e1 == e2, "S3Error Eq should match equal errors")
+	t.Assert(e1 != e3, "S3Error Eq should distinguish kinds")
+	t.Equal(e1.kind.ToString(), "InvalidInput")
+	t.Equal(e1.ToString(), "InvalidInput: bad bucket")
+	t.Equal(e3.ToString(), "InvalidConfig: bad endpoint")
+
+	match ValidateBucketName("A") {
+		.Ok(_) => t.Fail("expected invalid bucket error")
+		.Err(e) => {
+			t.Assert(e.kind == .InvalidInput, "expected InvalidInput kind, got: " + e.kind.ToString())
+			t.Assert(e.ToString().Contains("InvalidInput:"), "expected kind prefix in ToString: " + e.ToString())
+		}
+	}
+
+	let badCfg = S3Config.New("ftp://example.com", "us-east-1", "ak", "sk")
+	match ResolveRequestTarget(badCfg, "valid-bucket", "key") {
+		.Ok(_) => t.Fail("expected invalid config error")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig, "expected InvalidConfig kind, got: " + e.kind.ToString())
+	}
+
+	match ParseListObjectsV2Xml("<Nope/>") {
+		.Ok(_) => t.Fail("expected parse error")
+		.Err(e) => t.Assert(e.kind == .Parse, "expected Parse kind, got: " + e.kind.ToString())
+	}
+
+	match ParseErrorXml("<Error><Code>NoSuchKey</Code><Message>missing</Message><RequestId>R1</RequestId></Error>", 404) {
+		.Ok(parsed) => {
+			t.Assert(parsed.kind == .Service, "expected Service kind for XML error")
+			t.Equal(parsed.statusCode, 404)
+			t.Equal(parsed.code, "NoSuchKey")
+			t.Assert(parsed.ToString().Contains("HTTP 404 NoSuchKey"), "unexpected ToString: " + parsed.ToString())
+		}
+		.Err(e) => t.Fail("unexpected ParseErrorXml error: " + e.ToString())
+	}
+
+	t.Assert(ClassifyTransportError("dial timeout", false).kind == .Timeout, "timeout classification failed")
+	t.Assert(ClassifyTransportError("body exceeds limit", false).kind == .LimitExceeded, "limit classification failed")
+	t.Assert(ClassifyTransportError("certificate verify failed", true).kind == .Tls, "tls classification failed")
+	t.Assert(ClassifyTransportError("connection reset", false).kind == .Io, "io classification failed")
 }

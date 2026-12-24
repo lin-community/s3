@@ -1,6 +1,6 @@
 [package]
 name = "s3"
-version = "0.2.1"
+version = "0.3.0"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin S3-compatible object storage client with AWS Signature Version 4 signing, presigned URLs, and XML response parsing."
@@ -8,5 +8,5 @@ description_zh = "纯 Lin 实现的 S3 兼容对象存储客户端，内置 AWS 
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/hmac" = ">=0.1.4"
-"lin-community/tls" = ">=0.2.0"
+"lin-community/hmac" = ">=0.2.0"
+"lin-community/tls" = ">=0.3.6"

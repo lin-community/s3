@@ -55,10 +55,10 @@ fun ParseContentsElement(xml: String, start: I64, end: I64) -> ObjectInfo {
 }
 
 /// Parses an S3 `ListObjectsV2` XML response body (`<ListBucketResult>`) in a single O(n) pass.
-pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! String {
+pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! S3Error {
 	let root = match FindRootXmlElement(xml, "ListBucketResult") {
 		.Some(r) => r
-		.None => return .Err("s3: missing <ListBucketResult> element in XML response")
+		.None => return .Err(S3Error.New(.Parse, "missing <ListBucketResult> element in XML response"))
 	}
 
 	var name = ""
@@ -136,10 +136,10 @@ pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! String {
 }
 
 /// Parses an S3 XML `<Error>` response body in a single O(n) pass.
-pub fun ParseErrorXml(xml: String, statusCode: I64) -> S3Error ! String {
+pub fun ParseErrorXml(xml: String, statusCode: I64) -> S3Error ! S3Error {
 	let root = match FindRootXmlElement(xml, "Error") {
 		.Some(r) => r
-		.None => return .Err("s3: missing <Error> element in XML response")
+		.None => return .Err(S3Error.New(.Parse, "missing <Error> element in XML response"))
 	}
 	var code = ""
 	var message = ""
@@ -169,6 +169,7 @@ pub fun ParseErrorXml(xml: String, statusCode: I64) -> S3Error ! String {
 		}
 	}
 	.Ok(S3Error{
+		kind: .Service
 		statusCode: statusCode
 		code: code
 		message: message

@@ -456,9 +456,9 @@ pub fun DeriveSigningKey(secretKey: String, dateStamp: String, region: String, s
 	Array32ToList(DeriveSigningKeyArray(secretKey, dateStamp, region, service))
 }
 
-fun ValidateAmzDate(amzDate: String) -> Unit ! String {
+fun ValidateAmzDate(amzDate: String) -> Unit ! S3Error {
 	if amzDate.Len() != 16 || amzDate.ByteAt(8) != b'T' || amzDate.ByteAt(15) != b'Z' {
-		return .Err("s3: invalid amzDate format (expected YYYYMMDDTHHMMSSZ): " + amzDate)
+		return .Err(S3Error.New(.InvalidInput, "invalid amzDate format (expected YYYYMMDDTHHMMSSZ): " + amzDate))
 	}
 	.Ok(.())
 }

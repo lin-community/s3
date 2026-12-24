@@ -18,13 +18,15 @@ fun BuildStringToSign(amzDate: String, credentialScope: String, canonicalRequest
 	stsSb.Build()
 }
 
-fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: String) -> SigV4Result ! String {
+fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: String) -> SigV4Result ! S3Error {
 	try ValidateAmzDate(req.amzDate)
 	let service = if req.service == "" { DEFAULT_SERVICE } else { req.service }
 	let dateStamp = req.amzDate[0..8]
 	let payloadHash = if req.payloadHash == "" { EMPTY_SHA256_HEX } else { req.payloadHash }
 	let method = AsciiToUpper(TrimSpaces(req.method))
-	if method == "" { return .Err("s3: HTTP method cannot be empty") }
+	if method == "" {
+		return .Err(S3Error.New(.InvalidInput, "HTTP method cannot be empty"))
+	}
 
 	// Copy caller headers and normalize required x-amz-* headers without duplicating case variants.
 	let hdrs: Map[String, String] = [:]
@@ -91,7 +93,7 @@ fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: Stri
 ///
 /// Automatically ensures `x-amz-date`, `x-amz-content-sha256`, and (if non-empty) `x-amz-security-token`
 /// are present in the signed headers unless already provided.
-pub fun SignRequest(req: SigV4Request) -> SigV4Result ! String {
+pub fun SignRequest(req: SigV4Request) -> SigV4Result ! S3Error {
 	SignRequestPrecomputed(req, CanonicalUri(req.path), CanonicalQueryString(req.query))
 }
 
@@ -138,31 +140,31 @@ fun IsBucketIpv4Form(bucket: String) -> Bool {
 /// length must be 3..63, the name must start/end with a lowercase letter or digit,
 /// adjacent dots and IPv4-formatted names are rejected, and any other byte
 /// (including `/`, `\`, `?`, `#`, spaces, CR, LF, NUL) fails with an `InvalidInput` error.
-pub fun ValidateBucketName(bucket: String) -> Unit ! String {
+pub fun ValidateBucketName(bucket: String) -> Unit ! S3Error {
 	let n = bucket.Len()
 	if n < BUCKET_MIN_LEN || n > BUCKET_MAX_LEN {
-		return .Err("s3: InvalidInput: invalid bucket name: length must be 3..63")
+		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: length must be 3..63"))
 	}
 	let first = bucket.ByteAt(0)
 	let last = bucket.ByteAt(n - 1)
 	if !IsBucketLowerAlnum(first) || !IsBucketLowerAlnum(last) {
-		return .Err("s3: InvalidInput: invalid bucket name: must start and end with a lowercase letter or digit")
+		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: must start and end with a lowercase letter or digit"))
 	}
 	var prevDot = false
 	var i: I64 = 0
 	for i < n {
 		let b = bucket.ByteAt(i)
 		if !IsBucketNameChar(b) {
-			return .Err("s3: InvalidInput: invalid bucket name: only lowercase letters, digits, hyphens, and dots are allowed")
+			return .Err(S3Error.New(.InvalidInput, "invalid bucket name: only lowercase letters, digits, hyphens, and dots are allowed"))
 		}
 		if b == b'.' && prevDot {
-			return .Err("s3: InvalidInput: invalid bucket name: adjacent dots are not allowed")
+			return .Err(S3Error.New(.InvalidInput, "invalid bucket name: adjacent dots are not allowed"))
 		}
 		prevDot = b == b'.'
 		i += 1
 	}
 	if IsBucketIpv4Form(bucket) {
-		return .Err("s3: InvalidInput: invalid bucket name: must not be formatted as an IPv4 address")
+		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: must not be formatted as an IPv4 address"))
 	}
 	.Ok(.())
 }

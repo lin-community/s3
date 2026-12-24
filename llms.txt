@@ -20,33 +20,38 @@ Networked S3-compatible HTTP/HTTPS client (`S3Client`) built on `std.net` and `s
 - `pub struct GetObjectBytesOutput { pub body: List[U8] pub contentType: String pub etag: String pub contentLength: I64 pub lastModified: String pub headers: Map[String,String] }` — Output returned by `S3Client.GetObjectBytes` (lossless raw binary `List[U8]` body).
 - `pub struct PutObjectOutput { pub etag: String pub headers: Map[String,String] }` — Output returned by `S3Client.PutObject` and `S3Client.PutObjectBytes`.
 - `pub struct HeadObjectOutput { pub contentType: String pub etag: String pub contentLength: I64 pub lastModified: String pub headers: Map[String,String] }` — Output returned by `S3Client.HeadObject`.
+- `pub enum S3ErrorKind { InvalidInput InvalidConfig Protocol Parse LimitExceeded Timeout Io Tls Service Internal }` — Error category for `S3Error`.
+- `pub fun S3ErrorKind.Eq(self, other: S3ErrorKind) -> Bool`
+- `pub fun S3ErrorKind.ToString(self) -> String`
+- `pub struct S3Error { pub kind: S3ErrorKind pub message: String pub statusCode: I64 pub code: String pub resource: String pub requestId: String pub hostId: String }` — Structured error returned by all fallible `s3` operations.
+- `pub fun S3Error.New(kind: S3ErrorKind, message: String) -> S3Error` — Constructs a structured `S3Error` with the given `kind` and `message`.
+- `pub fun S3Error.Eq(self, other: S3Error) -> Bool`
+- `pub fun S3Error.ToString(self) -> String`
 - `pub struct S3Client { pub config: S3Config pub timeoutMs: I64 /* private fields */ }`
 - `pub fun S3Client.New(config: S3Config) -> S3Client` — High-level S3-compatible object storage client supporting AWS S3, MinIO, Cloudflare R2, and Aliyun OSS.
 - `pub fun S3Client.WithTimeoutMs(self, timeoutMs: I64) -> S3Client` — Returns a copy of this client configured with `timeoutMs` milliseconds for socket/TLS I/O.
 - `pub fun S3Client.WithKeepAlive(self, enabled: Bool) -> S3Client` — Returns a copy of this client with HTTP/1.1 keep-alive connection pooling enabled or disabled.
 - `pub fun S3Client.WithRootCaPem(self, pem: String) -> S3Client` — Returns a copy of this client using a custom PEM-encoded TLS root CA bundle for HTTPS requests.
 - `pub fun S3Client.Close(self)` — Closes and clears all idle keep-alive TCP connections held by this client.
-- `pub fun S3Client.PresignGet(self, bucket: String, key: String, expiresSeconds: I64) -> Result[String,String]` — Generates an AWS SigV4 presigned `GET` URL valid for `expiresSeconds` (1..604800).
-- `pub fun S3Client.PresignPut(self, bucket: String, key: String, expiresSeconds: I64) -> Result[String,String]` — Generates an AWS SigV4 presigned `PUT` URL valid for `expiresSeconds` (1..604800).
-- `pub fun S3Client.DoSignedRequest(self, method: String, bucket: String, key: String, query: List[QueryParam], extraHeaders: Map[String,String], body: String) -> Result[http.Response,String]` — Signs and executes an S3 HTTP/HTTPS request, returning the raw `std.http.Response`.
-- `pub fun S3Client.GetObject(self, bucket: String, key: String) -> Result[GetObjectOutput,String]` — Downloads an object from `bucket`/`key` (`GET`) as a `String`.
-- `pub fun S3Client.GetObjectBytes(self, bucket: String, key: String) -> Result[GetObjectBytesOutput,String]` — Downloads a binary object from `bucket`/`key` (`GET`) as lossless `List[U8]`.
-- `pub fun S3Client.PutObject(self, bucket: String, key: String, body: String, contentType: String) -> Result[PutObjectOutput,String]` — Uploads `body` to `bucket`/`key` (`PUT`) with optional `contentType` (defaults to `application/octet-stream`).
-- `pub fun S3Client.PutObjectBytes(self, bucket: String, key: String, body: List[U8], contentType: String) -> Result[PutObjectOutput,String]` — Uploads raw binary `body` bytes (`List[U8]`) to `bucket`/`key` (`PUT`) with optional `contentType`.
-- `pub fun S3Client.HeadObject(self, bucket: String, key: String) -> Result[HeadObjectOutput,String]` — Fetches object metadata without downloading the body (`HEAD`).
-- `pub fun S3Client.DeleteObject(self, bucket: String, key: String) -> Result[Unit,String]` — Deletes an object from `bucket`/`key` (`DELETE`).
-- `pub fun S3Client.ListObjectsV2(self, bucket: String, prefix: String, delimiter: String, maxKeys: I64, continuationToken: String) -> Result[ListObjectsResult,String]` — Lists objects in `bucket` using S3 `ListObjectsV2` (`list-type=2`).
-- `pub fun S3Client.CreateBucket(self, bucket: String) -> Result[Unit,String]` — Creates a new bucket (`PUT /<bucket>`).
-- `pub fun S3Client.DeleteBucket(self, bucket: String) -> Result[Unit,String]` — Deletes an empty bucket (`DELETE /<bucket>`).
+- `pub fun S3Client.PresignGet(self, bucket: String, key: String, expiresSeconds: I64) -> Result[String,S3Error]` — Generates an AWS SigV4 presigned `GET` URL valid for `expiresSeconds` (1..604800).
+- `pub fun S3Client.PresignPut(self, bucket: String, key: String, expiresSeconds: I64) -> Result[String,S3Error]` — Generates an AWS SigV4 presigned `PUT` URL valid for `expiresSeconds` (1..604800).
+- `pub fun S3Client.DoSignedRequest(self, method: String, bucket: String, key: String, query: List[QueryParam], extraHeaders: Map[String,String], body: String) -> Result[http.Response,S3Error]` — Signs and executes an S3 HTTP/HTTPS request, returning the raw `std.http.Response`.
+- `pub fun S3Client.GetObject(self, bucket: String, key: String) -> Result[GetObjectOutput,S3Error]` — Downloads an object from `bucket`/`key` (`GET`) as a `String`.
+- `pub fun S3Client.GetObjectBytes(self, bucket: String, key: String) -> Result[GetObjectBytesOutput,S3Error]` — Downloads a binary object from `bucket`/`key` (`GET`) as lossless `List[U8]`.
+- `pub fun S3Client.PutObject(self, bucket: String, key: String, body: String, contentType: String) -> Result[PutObjectOutput,S3Error]` — Uploads `body` to `bucket`/`key` (`PUT`) with optional `contentType` (defaults to `application/octet-stream`).
+- `pub fun S3Client.PutObjectBytes(self, bucket: String, key: String, body: List[U8], contentType: String) -> Result[PutObjectOutput,S3Error]` — Uploads raw binary `body` bytes (`List[U8]`) to `bucket`/`key` (`PUT`) with optional `contentType`.
+- `pub fun S3Client.HeadObject(self, bucket: String, key: String) -> Result[HeadObjectOutput,S3Error]` — Fetches object metadata without downloading the body (`HEAD`).
+- `pub fun S3Client.DeleteObject(self, bucket: String, key: String) -> Result[Unit,S3Error]` — Deletes an object from `bucket`/`key` (`DELETE`).
+- `pub fun S3Client.ListObjectsV2(self, bucket: String, prefix: String, delimiter: String, maxKeys: I64, continuationToken: String) -> Result[ListObjectsResult,S3Error]` — Lists objects in `bucket` using S3 `ListObjectsV2` (`list-type=2`).
+- `pub fun S3Client.CreateBucket(self, bucket: String) -> Result[Unit,S3Error]` — Creates a new bucket (`PUT /<bucket>`).
+- `pub fun S3Client.DeleteBucket(self, bucket: String) -> Result[Unit,S3Error]` — Deletes an empty bucket (`DELETE /<bucket>`).
 - `pub struct RequestTarget { pub scheme: String pub host: String pub port: I64 pub hostHeader: String pub rawPath: String pub encodedPath: String pub baseUrl: String }` — Resolved HTTP target for an S3 bucket/object operation.
-- `pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Result[RequestTarget,String]` — Resolves an `S3Config`, `bucket`, and `key` into a concrete HTTP target (path-style or virtual-hosted-style).
-- `pub fun PresignUrlAt(cfg: S3Config, method: String, bucket: String, key: String, extraQuery: List[QueryParam], expiresSeconds: I64, amzDate: String) -> Result[String,String]` — Generates an AWS SigV4 presigned URL at explicit UTC timestamp `amzDate` (`YYYYMMDDTHHMMSSZ`).
-- `pub fun PresignGetAt(cfg: S3Config, bucket: String, key: String, expiresSeconds: I64, amzDate: String) -> Result[String,String]` — Generates a deterministic AWS SigV4 presigned `GET` URL at UTC timestamp `amzDate`.
-- `pub fun PresignPutAt(cfg: S3Config, bucket: String, key: String, expiresSeconds: I64, amzDate: String) -> Result[String,String]` — Generates a deterministic AWS SigV4 presigned `PUT` URL at UTC timestamp `amzDate`.
+- `pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Result[RequestTarget,S3Error]` — Resolves an `S3Config`, `bucket`, and `key` into a concrete HTTP target (path-style or virtual-hosted-style).
+- `pub fun PresignUrlAt(cfg: S3Config, method: String, bucket: String, key: String, extraQuery: List[QueryParam], expiresSeconds: I64, amzDate: String) -> Result[String,S3Error]` — Generates an AWS SigV4 presigned URL at explicit UTC timestamp `amzDate` (`YYYYMMDDTHHMMSSZ`).
+- `pub fun PresignGetAt(cfg: S3Config, bucket: String, key: String, expiresSeconds: I64, amzDate: String) -> Result[String,S3Error]` — Generates a deterministic AWS SigV4 presigned `GET` URL at UTC timestamp `amzDate`.
+- `pub fun PresignPutAt(cfg: S3Config, bucket: String, key: String, expiresSeconds: I64, amzDate: String) -> Result[String,S3Error]` — Generates a deterministic AWS SigV4 presigned `PUT` URL at UTC timestamp `amzDate`.
 - `pub struct ObjectInfo { pub key: String pub lastModified: String pub etag: String pub size: I64 pub storageClass: String }` — Metadata for a single object returned by S3 `ListObjectsV2`.
 - `pub struct ListObjectsResult { pub name: String pub prefix: String pub delimiter: String pub keyCount: I64 pub maxKeys: I64 pub isTruncated: Bool pub continuationToken: String pub nextContinuationToken: String pub contents: List[ObjectInfo] pub commonPrefixes: List[String] }` — Parsed response for S3 `ListObjectsV2` (`<ListBucketResult>`).
-- `pub struct S3Error { pub statusCode: I64 pub code: String pub message: String pub resource: String pub requestId: String pub hostId: String }` — Parsed S3 XML error payload (`<Error>`).
-- `pub fun S3Error.ToString(self) -> String`
 - `pub fun XmlUnescape(s: String) -> String` — Unescapes standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#NN;`, `&#xHH;`).
 - `pub const SIGV4_ALGORITHM: String` — AWS Signature Version 4 algorithm identifier.
 - `pub const DEFAULT_SERVICE: String` — Default AWS service identifier for S3-compatible object storage.
@@ -67,8 +72,8 @@ Networked S3-compatible HTTP/HTTPS client (`S3Client`) built on `std.net` and `s
 - `pub struct SigV4Request { pub method: String pub path: String pub query: List[QueryParam] pub headers: Map[String,String] pub payloadHash: String pub accessKey: String pub secretKey: String pub sessionToken: String pub region: String pub service: String pub amzDate: String }` — Input parameters for AWS Signature Version 4 request signing.
 - `pub struct SigV4Result { pub canonicalRequest: String pub stringToSign: String pub credentialScope: String pub signedHeaders: String pub signature: String pub authorizationHeader: String pub amzDate: String pub payloadHash: String pub headers: Map[String,String] }` — Complete AWS SigV4 signing artifacts for inspecting, verifying, or transmitting signed requests.
 - `pub fun DeriveSigningKey(secretKey: String, dateStamp: String, region: String, service: String) -> List[U8]` — Derives the 32-byte AWS SigV4 signing key (`HMAC("AWS4"+secret -> date -> region -> service -> "aws4_request")`).
-- `pub fun SignRequest(req: SigV4Request) -> Result[SigV4Result,String]` — Signs an HTTP request using AWS Signature Version 4 (`Authorization` header mode).
-- `pub fun ValidateBucketName(bucket: String) -> Result[Unit,String]` — Validates an S3 bucket name against S3 naming rules.
+- `pub fun SignRequest(req: SigV4Request) -> Result[SigV4Result,S3Error]` — Signs an HTTP request using AWS Signature Version 4 (`Authorization` header mode).
+- `pub fun ValidateBucketName(bucket: String) -> Result[Unit,S3Error]` — Validates an S3 bucket name against S3 naming rules.
 - `pub struct S3Config { pub endpoint: String pub region: String pub accessKey: String pub secretKey: String pub sessionToken: String pub pathStyle: Bool pub service: String pub rootCaPem: String }` — S3-compatible object storage endpoint & credential configuration.
 - `pub fun S3Config.New(endpoint: String, region: String, accessKey: String, secretKey: String) -> S3Config` — Creates a generic `S3Config` targeting `endpoint` (defaults to path-style `false`, service `"s3"`).
 - `pub fun S3Config.Aws(region: String, accessKey: String, secretKey: String) -> S3Config` — Creates an `S3Config` for AWS S3 (`https://s3.<region>.amazonaws.com`, virtual-hosted style).
@@ -78,6 +83,6 @@ Networked S3-compatible HTTP/HTTPS client (`S3Client`) built on `std.net` and `s
 - `pub fun S3Config.WithSessionToken(self, token: String) -> S3Config` — Returns a copy of this config with a temporary STS `sessionToken`.
 - `pub fun S3Config.WithPathStyle(self, pathStyle: Bool) -> S3Config` — Returns a copy of this config with explicit `pathStyle` routing (`true` for path-style, `false` for virtual-hosted).
 - `pub fun S3Config.WithRootCaPem(self, pem: String) -> S3Config` — Returns a copy of this config with a custom PEM-encoded TLS root CA bundle.
-- `pub fun ParseListObjectsV2Xml(xml: String) -> Result[ListObjectsResult,String]` — Parses an S3 `ListObjectsV2` XML response body (`<ListBucketResult>`) in a single O(n) pass.
-- `pub fun ParseErrorXml(xml: String, statusCode: I64) -> Result[S3Error,String]` — Parses an S3 XML `<Error>` response body in a single O(n) pass.
+- `pub fun ParseListObjectsV2Xml(xml: String) -> Result[ListObjectsResult,S3Error]` — Parses an S3 `ListObjectsV2` XML response body (`<ListBucketResult>`) in a single O(n) pass.
+- `pub fun ParseErrorXml(xml: String, statusCode: I64) -> Result[S3Error,S3Error]` — Parses an S3 XML `<Error>` response body in a single O(n) pass.
 
