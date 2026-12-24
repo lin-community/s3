@@ -4,7 +4,7 @@ Pure-Lin S3-compatible object storage client with built-in AWS Signature Version
 
 ## Features
 
-- **Pure Lin with zero external binaries; depends only on the pure-Lin `lin-community/hmac` and `lin-community/tls` packages**: AWS SigV4 signer with stack-allocated `Array[U8, 32]` SHA-256/HMAC-SHA256 digests and `Slice[U8]` inputs (`std.hash` / `std.encoding`, no `List[U8]`/`String` glue on the signing path), RFC 3986 URI/query canonicalizer, UTC calendar formatter, S3 XML parser, and an HTTPS transport backed by `lin-community/tls`.
+- **Pure Lin with zero external binaries; depends only on the pure-Lin `lin-community/hmac` and `lin-community/tls` packages**: AWS SigV4 signer delegating SHA-256, HMAC-SHA256, and key zeroization to `std.crypto` with stack-allocated `Array[U8, 32]` digests and `Slice[U8]` inputs (`std.crypto` / `std.encoding`, no `List[U8]`/`String` glue on the signing path), RFC 3986 URI/query canonicalizer, UTC calendar formatter, S3 XML parser, and an HTTPS transport backed by `lin-community/tls`.
 - **Verified against AWS SigV4 Test Suite**: Exact match on official AWS S3 SigV4 `GET`, `PUT`, `GET Bucket (List Objects)`, `GET Bucket Lifecycle`, and `Presigned GET URL` vectors, including `UNSIGNED-PAYLOAD` and STS `X-Amz-Security-Token` support.
 - **Multi-Provider Endpoint Routing**: Supports both **path-style** and **virtual-hosted-style** addressing out of the box (`S3Config.Aws`, `S3Config.Minio`, `S3Config.R2`, `S3Config.AliyunOss`, or custom `S3Config.New`), including bracketed IPv6 endpoints such as `http://[::1]:9000` in path-style mode.
 - **Presigned URLs**: `PresignGet`, `PresignPut`, and deterministic `PresignGetAt` / `PresignPutAt` / `PresignUrlAt`.
@@ -15,7 +15,7 @@ Pure-Lin S3-compatible object storage client with built-in AWS Signature Version
 
 ```toml
 [dependencies]
-"lin-community/s3" = "0.1.7"
+"lin-community/s3" = "0.2.0"
 ```
 
 ```bash

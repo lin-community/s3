@@ -1,11 +1,13 @@
 //! Pure-Lin AWS Signature Version 4 (SigV4) signer, S3 presigned URL generator,
 //! endpoint URL router (path-style & virtual-hosted-style), and S3 XML parser.
 //!
-//! This core module depends only on `core.sort`, `std.hash`, and `std.encoding`,
-//! and has zero OS or networking dependencies. SHA-256 and HMAC-SHA256 use
-//! stack-allocated `Array[U8, 32]` digests and `Slice[U8]` inputs for zero-heap-allocation SigV4.
+//! This core module depends only on `core.sort`, `std.crypto`, `std.hash`, and `std.encoding`,
+//! and has zero OS or networking dependencies. SHA-256 and HMAC-SHA256 delegate to
+//! `std.crypto` with stack-allocated `Array[U8, 32]` digests and `Slice[U8]` inputs,
+//! clearing intermediate signing keys via `crypto.Zeroize`.
 
 import core.sort
+import std.crypto
 import std.encoding
 import std.hash
 
@@ -54,27 +56,6 @@ fun Array32ToList(a: Array[U8, 32]) -> List[U8] {
 	out
 }
 
-/// Builds the padded 64-byte HMAC-SHA256 key block from a raw key slice entirely on the stack.
-@NoGC
-fun HmacSha256KeyBlock(key: Slice[U8]) -> Array[U8, 64] {
-	var block = Array[U8, 64].Zero()
-	if key.Len() > 64 {
-		let kh = hash.Sha256(key)
-		var i: I64 = 0
-		for i < 32 {
-			block[i] = kh[i]
-			i += 1
-		}
-	} else {
-		var i: I64 = 0
-		for i < key.Len() {
-			block[i] = key[i]
-			i += 1
-		}
-	}
-	block
-}
-
 /// Builds the padded 64-byte HMAC-SHA256 key block from a two-part key (`prefix || suffix`) without concatenation.
 @NoGC
 fun HmacSha256KeyBlockPair(prefix: Slice[U8], suffix: Slice[U8]) -> Array[U8, 64] {
@@ -84,12 +65,13 @@ fun HmacSha256KeyBlockPair(prefix: Slice[U8], suffix: Slice[U8]) -> Array[U8, 64
 		var h = hash.Sha256Hasher.New()
 		h.Update(prefix)
 		h.Update(suffix)
-		let kh = h.Finish()
+		var kh = h.Finish()
 		var i: I64 = 0
 		for i < 32 {
 			block[i] = kh[i]
 			i += 1
 		}
+		crypto.Zeroize(kh.AsSlice())
 	} else {
 		var i: I64 = 0
 		for i < prefix.Len() {
@@ -105,58 +87,33 @@ fun HmacSha256KeyBlockPair(prefix: Slice[U8], suffix: Slice[U8]) -> Array[U8, 64
 	block
 }
 
-/// Computes RFC 2104 HMAC-SHA256 over `data` with a prepared key block, returning a stack-allocated 32-byte array.
-@NoGC
-fun HmacSha256Block(kBlock: Array[U8, 64], data: Slice[U8]) -> Array[U8, 32] {
-	var ipad = Array[U8, 64].Zero()
-	var opad = Array[U8, 64].Zero()
-	var j: I64 = 0
-	for j < 64 {
-		ipad[j] = kBlock[j] ^ 0x36 as U8
-		opad[j] = kBlock[j] ^ 0x5c as U8
-		j += 1
-	}
-	var inner = hash.Sha256Hasher.New()
-	inner.Update(ipad.AsSlice())
-	inner.Update(data)
-	let innerDigest = inner.Finish()
-	var outer = hash.Sha256Hasher.New()
-	outer.Update(opad.AsSlice())
-	outer.Update(innerDigest.AsSlice())
-	outer.Finish()
-}
-
-/// Computes raw HMAC-SHA256 of `data` under `key` with zero intermediate heap allocation.
-fun HmacSha256Slices(key: Slice[U8], data: Slice[U8]) -> Array[U8, 32] {
-	HmacSha256Block(HmacSha256KeyBlock(key), data)
-}
-
 /// Encodes raw bytes as a lowercase hexadecimal string via `std.encoding`.
 pub fun BytesToHex(bytes: List[U8]) -> String {
 	encoding.HexEncode(bytes.AsSlice())
 }
 
-/// Computes the lowercase hex SHA-256 digest of `data` via stack-allocated `std.hash`.
+/// Computes the lowercase hex SHA-256 digest of `data` via `std.crypto`.
 pub fun Sha256Hex(data: String) -> String {
-	hash.Sha256Hex(data.Bytes())
+	let digest = crypto.Sha256(data.Bytes())
+	encoding.HexEncode(digest.AsSlice())
 }
 
-/// Computes the lowercase hex SHA-256 digest of raw bytes `data` via stack-allocated `std.hash`.
+/// Computes the lowercase hex SHA-256 digest of raw bytes `data` via `std.crypto`.
 pub fun Sha256HexBytes(data: List[U8]) -> String {
 	if data.Len() == 0 { return EMPTY_SHA256_HEX }
-	hash.Sha256Hex(data.AsSlice())
+	let digest = crypto.Sha256(data.AsSlice())
+	encoding.HexEncode(digest.AsSlice())
 }
 
 /// Computes RFC 2104 HMAC-SHA256 of `msg` using raw `key` bytes (returns 32 bytes).
 pub fun HmacSha256Bytes(key: List[U8], msg: String) -> List[U8] {
-	let mac = HmacSha256Slices(key.AsSlice(), msg.Bytes())
+	let mac = crypto.HmacSha256(key.AsSlice(), msg.Bytes())
 	Array32ToList(mac)
 }
 
 /// Computes RFC 2104 HMAC-SHA256 of `msg` using raw `key` bytes as a 64-char lowercase hex string.
 pub fun HmacSha256Hex(key: List[U8], msg: String) -> String {
-	// WORKAROUND(lin): bind returned Array before .AsSlice(); see LIN_ISSUES.md #ISSUE-056
-	let mac = HmacSha256Slices(key.AsSlice(), msg.Bytes())
+	let mac = crypto.HmacSha256(key.AsSlice(), msg.Bytes())
 	encoding.HexEncode(mac.AsSlice())
 }
 
@@ -482,11 +439,16 @@ pub struct SigV4Result {
 
 /// Derives the stack-allocated 32-byte AWS SigV4 signing key without intermediate heap allocations.
 fun DeriveSigningKeyArray(secretKey: String, dateStamp: String, region: String, service: String) -> Array[U8, 32] {
-	let kSecretBlock = HmacSha256KeyBlockPair("AWS4".Bytes(), secretKey.Bytes())
-	let kDate = HmacSha256Block(kSecretBlock, dateStamp.Bytes())
-	let kRegion = HmacSha256Block(HmacSha256KeyBlock(kDate.AsSlice()), region.Bytes())
-	let kService = HmacSha256Block(HmacSha256KeyBlock(kRegion.AsSlice()), service.Bytes())
-	HmacSha256Block(HmacSha256KeyBlock(kService.AsSlice()), "aws4_request".Bytes())
+	var kSecretBlock = HmacSha256KeyBlockPair("AWS4".Bytes(), secretKey.Bytes())
+	var kDate = crypto.HmacSha256(kSecretBlock.AsSlice(), dateStamp.Bytes())
+	crypto.Zeroize(kSecretBlock.AsSlice())
+	var kRegion = crypto.HmacSha256(kDate.AsSlice(), region.Bytes())
+	crypto.Zeroize(kDate.AsSlice())
+	var kService = crypto.HmacSha256(kRegion.AsSlice(), service.Bytes())
+	crypto.Zeroize(kRegion.AsSlice())
+	let signingKey = crypto.HmacSha256(kService.AsSlice(), "aws4_request".Bytes())
+	crypto.Zeroize(kService.AsSlice())
+	signingKey
 }
 
 /// Derives the 32-byte AWS SigV4 signing key (`HMAC("AWS4"+secret -> date -> region -> service -> "aws4_request")`).
@@ -562,7 +524,7 @@ fun BuildStringToSign(amzDate: String, credentialScope: String, canonicalRequest
 	stsSb.AppendByte(b'\n')
 	stsSb.Append(credentialScope)
 	stsSb.AppendByte(b'\n')
-	stsSb.Append(hash.Sha256Hex(canonicalRequest.Bytes()))
+	stsSb.Append(Sha256Hex(canonicalRequest))
 	stsSb.Build()
 }
 
@@ -614,8 +576,9 @@ fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: Stri
 	let credentialScope = dateStamp + "/" + req.region + "/" + service + "/aws4_request"
 	let stringToSign = BuildStringToSign(req.amzDate, credentialScope, canonicalRequest)
 
-	let signingKey = DeriveSigningKeyArray(req.secretKey, dateStamp, req.region, service)
-	let sigMac = HmacSha256Slices(signingKey.AsSlice(), stringToSign.Bytes())
+	var signingKey = DeriveSigningKeyArray(req.secretKey, dateStamp, req.region, service)
+	let sigMac = crypto.HmacSha256(signingKey.AsSlice(), stringToSign.Bytes())
+	crypto.Zeroize(signingKey.AsSlice())
 	let signature = encoding.HexEncode(sigMac.AsSlice())
 	let authHeader = SIGV4_ALGORITHM + " Credential=" + req.accessKey + "/" + credentialScope + ",SignedHeaders=" + signedHeaders + ",Signature=" + signature
 
@@ -955,8 +918,9 @@ pub fun PresignUrlAt(cfg: S3Config, method: String, bucket: String, key: String,
 	let canonicalRequest = BuildCanonicalRequest(upperMethod, target.encodedPath, canonQuery, canonHeaders, signedHeaders, UNSIGNED_PAYLOAD)
 	let stringToSign = BuildStringToSign(amzDate, credScope, canonicalRequest)
 
-	let signingKey = DeriveSigningKeyArray(cfg.secretKey, dateStamp, cfg.region, service)
-	let sigMac = HmacSha256Slices(signingKey.AsSlice(), stringToSign.Bytes())
+	var signingKey = DeriveSigningKeyArray(cfg.secretKey, dateStamp, cfg.region, service)
+	let sigMac = crypto.HmacSha256(signingKey.AsSlice(), stringToSign.Bytes())
+	crypto.Zeroize(signingKey.AsSlice())
 	let signature = encoding.HexEncode(sigMac.AsSlice())
 
 	.Ok(target.baseUrl + "?" + canonQuery + "&X-Amz-Signature=" + signature)
