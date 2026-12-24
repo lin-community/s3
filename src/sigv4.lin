@@ -1,0 +1,243 @@
+import core.sort
+
+import std.crypto
+
+import std.encoding
+
+import std.hash
+
+fun BuildStringToSign(amzDate: String, credentialScope: String, canonicalRequest: String) -> String {
+	let stsSb = StringBuilder.New()
+	stsSb.Append(SIGV4_ALGORITHM)
+	stsSb.AppendByte(b'\n')
+	stsSb.Append(amzDate)
+	stsSb.AppendByte(b'\n')
+	stsSb.Append(credentialScope)
+	stsSb.AppendByte(b'\n')
+	stsSb.Append(Sha256Hex(canonicalRequest))
+	stsSb.Build()
+}
+
+fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: String) -> SigV4Result ! String {
+	try ValidateAmzDate(req.amzDate)
+	let service = if req.service == "" { DEFAULT_SERVICE } else { req.service }
+	let dateStamp = req.amzDate[0..8]
+	let payloadHash = if req.payloadHash == "" { EMPTY_SHA256_HEX } else { req.payloadHash }
+	let method = AsciiToUpper(TrimSpaces(req.method))
+	if method == "" { return .Err("s3: HTTP method cannot be empty") }
+
+	// Copy caller headers and normalize required x-amz-* headers without duplicating case variants.
+	let hdrs: Map[String, String] = [:]
+	var hasAmzDate = false
+	var hasContentSha = false
+	var hasSecToken = false
+	let keys = req.headers.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		let lk = AsciiToLower(TrimSpaces(k))
+		if lk == "x-amz-date" {
+			hasAmzDate = true
+		}
+		if lk == "x-amz-content-sha256" {
+			hasContentSha = true
+		}
+		if lk == "x-amz-security-token" {
+			hasSecToken = true
+		}
+		hdrs.Set(k, req.headers.GetOr(k, ""))
+		i += 1
+	}
+	if !hasAmzDate {
+		hdrs.Set("X-Amz-Date", req.amzDate)
+	}
+	if !hasContentSha {
+		hdrs.Set("X-Amz-Content-Sha256", payloadHash)
+	}
+	if req.sessionToken != "" && !hasSecToken {
+		hdrs.Set("X-Amz-Security-Token", req.sessionToken)
+	}
+
+	let hdrPair = BuildCanonicalHeaders(hdrs)
+	let canonHeaders = hdrPair.0
+	let signedHeaders = hdrPair.1
+
+	let canonicalRequest = BuildCanonicalRequest(method, canonUri, canonQuery, canonHeaders, signedHeaders, payloadHash)
+	let credentialScope = dateStamp + "/" + req.region + "/" + service + "/aws4_request"
+	let stringToSign = BuildStringToSign(req.amzDate, credentialScope, canonicalRequest)
+
+	var signingKey = DeriveSigningKeyArray(req.secretKey, dateStamp, req.region, service)
+	let sigMac = crypto.HmacSha256(signingKey.AsSlice(), stringToSign.Bytes())
+	crypto.Zeroize(signingKey.AsSlice())
+	let signature = encoding.HexEncode(sigMac.AsSlice())
+	let authHeader = SIGV4_ALGORITHM + " Credential=" + req.accessKey + "/" + credentialScope + ",SignedHeaders=" + signedHeaders + ",Signature=" + signature
+
+	hdrs.Set("Authorization", authHeader)
+
+	.Ok(SigV4Result{
+		canonicalRequest: canonicalRequest
+		stringToSign: stringToSign
+		credentialScope: credentialScope
+		signedHeaders: signedHeaders
+		signature: signature
+		authorizationHeader: authHeader
+		amzDate: req.amzDate
+		payloadHash: payloadHash
+		headers: hdrs
+	})
+}
+
+/// Signs an HTTP request using AWS Signature Version 4 (`Authorization` header mode).
+///
+/// Automatically ensures `x-amz-date`, `x-amz-content-sha256`, and (if non-empty) `x-amz-security-token`
+/// are present in the signed headers unless already provided.
+pub fun SignRequest(req: SigV4Request) -> SigV4Result ! String {
+	SignRequestPrecomputed(req, CanonicalUri(req.path), CanonicalQueryString(req.query))
+}
+
+// --- S3 Configuration & URL Routing ---
+
+fun IsBucketLowerAlnum(b: U8) -> Bool {
+	if b >= b'a' && b <= b'z' { return true }
+	if b >= b'0' && b <= b'9' { return true }
+	false
+}
+
+fun IsBucketNameChar(b: U8) -> Bool {
+	if IsBucketLowerAlnum(b) { return true }
+	b == b'-' || b == b'.'
+}
+
+fun IsBucketIpv4Form(bucket: String) -> Bool {
+	var dots: I64 = 0
+	var labelLen: I64 = 0
+	var labelVal: I64 = 0
+	var i: I64 = 0
+	for i < bucket.Len() {
+		let b = bucket.ByteAt(i)
+		if b == b'.' {
+			if labelLen == 0 || labelLen > 3 || labelVal > 255 { return false }
+			dots += 1
+			labelLen = 0
+			labelVal = 0
+		} else if b >= b'0' && b <= b'9' {
+			labelLen += 1
+			labelVal = labelVal * 10 + (b - b'0') as I64
+			if labelLen > 3 || labelVal > 255 { return false }
+		} else {
+			return false
+		}
+		i += 1
+	}
+	dots == 3 && labelLen > 0 && labelLen <= 3 && labelVal <= 255
+}
+
+/// Validates an S3 bucket name against S3 naming rules.
+///
+/// Allowed characters are lowercase ASCII letters, digits, hyphens, and dots;
+/// length must be 3..63, the name must start/end with a lowercase letter or digit,
+/// adjacent dots and IPv4-formatted names are rejected, and any other byte
+/// (including `/`, `\`, `?`, `#`, spaces, CR, LF, NUL) fails with an `InvalidInput` error.
+pub fun ValidateBucketName(bucket: String) -> Unit ! String {
+	let n = bucket.Len()
+	if n < BUCKET_MIN_LEN || n > BUCKET_MAX_LEN {
+		return .Err("s3: InvalidInput: invalid bucket name: length must be 3..63")
+	}
+	let first = bucket.ByteAt(0)
+	let last = bucket.ByteAt(n - 1)
+	if !IsBucketLowerAlnum(first) || !IsBucketLowerAlnum(last) {
+		return .Err("s3: InvalidInput: invalid bucket name: must start and end with a lowercase letter or digit")
+	}
+	var prevDot = false
+	var i: I64 = 0
+	for i < n {
+		let b = bucket.ByteAt(i)
+		if !IsBucketNameChar(b) {
+			return .Err("s3: InvalidInput: invalid bucket name: only lowercase letters, digits, hyphens, and dots are allowed")
+		}
+		if b == b'.' && prevDot {
+			return .Err("s3: InvalidInput: invalid bucket name: adjacent dots are not allowed")
+		}
+		prevDot = b == b'.'
+		i += 1
+	}
+	if IsBucketIpv4Form(bucket) {
+		return .Err("s3: InvalidInput: invalid bucket name: must not be formatted as an IPv4 address")
+	}
+	.Ok(.())
+}
+
+/// S3-compatible object storage endpoint & credential configuration.
+///
+/// Works with AWS S3, MinIO, Cloudflare R2, Aliyun OSS, and other S3-compatible services.
+pub struct S3Config {
+	pub endpoint: String
+	pub region: String
+	pub accessKey: String
+	pub secretKey: String
+	pub sessionToken: String
+	pub pathStyle: Bool
+	pub service: String
+	pub rootCaPem: String = ""
+}
+
+def S3Config {
+	/// Creates a generic `S3Config` targeting `endpoint` (defaults to path-style `false`, service `"s3"`).
+	pub fun New(endpoint: String, region: String, accessKey: String, secretKey: String) -> S3Config {
+		S3Config{
+			endpoint: endpoint
+			region: region
+			accessKey: accessKey
+			secretKey: secretKey
+			sessionToken: ""
+			pathStyle: false
+			service: DEFAULT_SERVICE
+			rootCaPem: ""
+		}
+	}
+
+	/// Creates an `S3Config` for AWS S3 (`https://s3.<region>.amazonaws.com`, virtual-hosted style).
+	pub fun Aws(region: String, accessKey: String, secretKey: String) -> S3Config {
+		let ep = if region == "us-east-1" { "https://s3.amazonaws.com" } else { "https://s3." + region + ".amazonaws.com" }
+		S3Config.New(ep, region, accessKey, secretKey)
+	}
+
+	/// Creates an `S3Config` for MinIO (path-style addressing, default region `"us-east-1"`).
+	pub fun Minio(endpoint: String, accessKey: String, secretKey: String) -> S3Config {
+		S3Config.New(endpoint, "us-east-1", accessKey, secretKey).WithPathStyle(true)
+	}
+
+	/// Creates an `S3Config` for Cloudflare R2 (`https://<accountId>.r2.cloudflarestorage.com`, region `"auto"`, path-style).
+	pub fun R2(accountId: String, accessKey: String, secretKey: String) -> S3Config {
+		S3Config.New("https://" + accountId + ".r2.cloudflarestorage.com", "auto", accessKey, secretKey).WithPathStyle(true)
+	}
+
+	/// Creates an `S3Config` for Aliyun OSS S3-compatible endpoint (`https://oss-<region>.aliyuncs.com`, virtual-hosted style).
+	pub fun AliyunOss(region: String, accessKey: String, secretKey: String) -> S3Config {
+		S3Config.New("https://oss-" + region + ".aliyuncs.com", region, accessKey, secretKey)
+	}
+
+	/// Returns a copy of this config with a temporary STS `sessionToken`.
+	pub fun WithSessionToken(self, token: String) -> S3Config {
+		var copy = self
+		copy.sessionToken = token
+		copy
+	}
+
+	/// Returns a copy of this config with explicit `pathStyle` routing (`true` for path-style, `false` for virtual-hosted).
+	pub fun WithPathStyle(self, pathStyle: Bool) -> S3Config {
+		var copy = self
+		copy.pathStyle = pathStyle
+		copy
+	}
+
+	/// Returns a copy of this config with a custom PEM-encoded TLS root CA bundle.
+	///
+	/// When empty, the system trust store is used and server certificate/hostname
+	/// verification remains enabled.
+	pub fun WithRootCaPem(self, pem: String) -> S3Config {
+		var copy = self
+		copy.rootCaPem = pem
+		copy
+	}
+}

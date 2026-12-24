@@ -1,0 +1,497 @@
+import core.sort
+
+import std.crypto
+
+import std.encoding
+
+import std.hash
+
+/// Resolved HTTP target for an S3 bucket/object operation.
+pub struct RequestTarget {
+	pub scheme: String
+	pub host: String
+	pub port: I64
+	pub hostHeader: String
+	pub rawPath: String
+	pub encodedPath: String
+	pub baseUrl: String
+}
+
+/// Resolves an `S3Config`, `bucket`, and `key` into a concrete HTTP target (path-style or virtual-hosted-style).
+pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> RequestTarget ! String {
+	try ValidateBucketName(bucket)
+	let ep = TrimSpaces(cfg.endpoint)
+	var scheme = ""
+	var rest = ""
+	var defaultPort: I64 = HTTP_DEFAULT_PORT
+	if ep.StartsWith("https://") {
+		scheme = "https"
+		rest = ep[8..ep.Len()]
+		defaultPort = HTTPS_DEFAULT_PORT
+	} else if ep.StartsWith("http://") {
+		scheme = "http"
+		rest = ep[7..ep.Len()]
+		defaultPort = HTTP_DEFAULT_PORT
+	} else {
+		return .Err("s3: endpoint must start with http:// or https://")
+	}
+
+	var slash = rest.Len()
+	var i: I64 = 0
+	for i < rest.Len() {
+		if rest.ByteAt(i) == b'/' {
+			slash = i
+			break
+		}
+		i += 1
+	}
+	let authority = rest[0..slash]
+	if authority.Len() == 0 { return .Err("s3: empty host in endpoint") }
+
+	// Optional endpoint base path (strip trailing slash)
+	var basePath = if slash < rest.Len() { rest[slash..rest.Len()] } else { "" }
+	for basePath.Len() > 0 && basePath.ByteAt(basePath.Len() - 1) == b'/' {
+		basePath = basePath[0..basePath.Len() - 1]
+	}
+
+	// Support IPv4/hostname `host[:port]` and bracketed IPv6 literals `[::1][:port]`.
+	var epHost = authority
+	var port = defaultPort
+	if authority.ByteAt(0) == b'[' {
+		let closeBracket = FindByteFrom(authority, b']', 0, authority.Len())
+		if closeBracket < 0 { return .Err("s3: unterminated IPv6 host in endpoint") }
+		if closeBracket == 1 { return .Err("s3: empty IPv6 host in endpoint") }
+		epHost = authority[0..closeBracket + 1]
+		if closeBracket + 1 < authority.Len() {
+			if authority.ByteAt(closeBracket + 1) != b':' {
+				return .Err("s3: invalid authority suffix after IPv6 host")
+			}
+			port = match ParseI64Strict(authority[closeBracket + 2..authority.Len()]) {
+				.Some(p) => p
+				.None => return .Err("s3: invalid port in endpoint")
+			}
+		}
+	} else {
+		var colon: I64 = -1
+		var ci: I64 = 0
+		for ci < authority.Len() {
+			if authority.ByteAt(ci) == b':' {
+				colon = ci
+				break
+			}
+			ci += 1
+		}
+		if colon >= 0 {
+			epHost = authority[0..colon]
+			port = match ParseI64Strict(authority[colon + 1..authority.Len()]) {
+				.Some(p) => p
+				.None => return .Err("s3: invalid port in endpoint")
+			}
+		}
+	}
+	if epHost.Len() == 0 { return .Err("s3: empty host in endpoint") }
+	if port <= 0 || port > MAX_TCP_PORT {
+		return .Err("s3: endpoint port out of range (1..65535)")
+	}
+	if authority.ByteAt(0) == b'[' && !cfg.pathStyle {
+		return .Err("s3: IPv6 literal endpoints require path-style addressing")
+	}
+
+	var cleanKey = key
+	for cleanKey.Len() > 0 && cleanKey.ByteAt(0) == b'/' {
+		cleanKey = cleanKey[1..cleanKey.Len()]
+	}
+
+	var targetHost = epHost
+	var rawPath = basePath
+	if cfg.pathStyle {
+		if bucket != "" {
+			rawPath = rawPath + "/" + bucket
+		}
+		if cleanKey != "" {
+			rawPath = rawPath + "/" + cleanKey
+		}
+	} else {
+		if bucket != "" {
+			targetHost = bucket + "." + epHost
+		}
+		if cleanKey != "" {
+			rawPath = rawPath + "/" + cleanKey
+		}
+	}
+	if rawPath == "" {
+		rawPath = "/"
+	}
+
+	let encodedPath = CanonicalUri(rawPath)
+	let hostHeader = if port != defaultPort { targetHost + ":" + port.ToString() } else { targetHost }
+	let baseUrl = scheme + "://" + hostHeader + encodedPath
+
+	.Ok(RequestTarget{
+		scheme: scheme
+		host: targetHost
+		port: port
+		hostHeader: hostHeader
+		rawPath: rawPath
+		encodedPath: encodedPath
+		baseUrl: baseUrl
+	})
+}
+
+/// Generates an AWS SigV4 presigned URL at explicit UTC timestamp `amzDate` (`YYYYMMDDTHHMMSSZ`).
+pub fun PresignUrlAt(cfg: S3Config, method: String, bucket: String, key: String, extraQuery: List[QueryParam], expiresSeconds: I64, amzDate: String) -> String ! String {
+	try ValidateAmzDate(amzDate)
+	if expiresSeconds <= 0 || expiresSeconds > MAX_PRESIGN_EXPIRES {
+		return .Err("s3: presign expiresSeconds must be in 1..604800")
+	}
+	let target = try ResolveRequestTarget(cfg, bucket, key)
+	let service = if cfg.service == "" { DEFAULT_SERVICE } else { cfg.service }
+	let dateStamp = amzDate[0..8]
+	let credScope = dateStamp + "/" + cfg.region + "/" + service + "/aws4_request"
+	let upperMethod = AsciiToUpper(TrimSpaces(method))
+
+	let query: List[QueryParam] = []
+	var qi: I64 = 0
+	for qi < extraQuery.Len() {
+		query.Push(extraQuery[qi])
+		qi += 1
+	}
+	query.Push(QueryParam.New("X-Amz-Algorithm", SIGV4_ALGORITHM))
+	query.Push(QueryParam.New("X-Amz-Credential", cfg.accessKey + "/" + credScope))
+	query.Push(QueryParam.New("X-Amz-Date", amzDate))
+	query.Push(QueryParam.New("X-Amz-Expires", expiresSeconds.ToString()))
+	query.Push(QueryParam.New("X-Amz-SignedHeaders", "host"))
+	if cfg.sessionToken != "" {
+		query.Push(QueryParam.New("X-Amz-Security-Token", cfg.sessionToken))
+	}
+
+	let canonQuery = CanonicalQueryString(query)
+	let canonHeaders = "host:" + target.hostHeader + "\n"
+	let signedHeaders = "host"
+
+	let canonicalRequest = BuildCanonicalRequest(upperMethod, target.encodedPath, canonQuery, canonHeaders, signedHeaders, UNSIGNED_PAYLOAD)
+	let stringToSign = BuildStringToSign(amzDate, credScope, canonicalRequest)
+
+	var signingKey = DeriveSigningKeyArray(cfg.secretKey, dateStamp, cfg.region, service)
+	let sigMac = crypto.HmacSha256(signingKey.AsSlice(), stringToSign.Bytes())
+	crypto.Zeroize(signingKey.AsSlice())
+	let signature = encoding.HexEncode(sigMac.AsSlice())
+
+	.Ok(target.baseUrl + "?" + canonQuery + "&X-Amz-Signature=" + signature)
+}
+
+/// Generates a deterministic AWS SigV4 presigned `GET` URL at UTC timestamp `amzDate`.
+pub fun PresignGetAt(cfg: S3Config, bucket: String, key: String, expiresSeconds: I64, amzDate: String) -> String ! String {
+	let empty: List[QueryParam] = []
+	PresignUrlAt(cfg, "GET", bucket, key, empty, expiresSeconds, amzDate)
+}
+
+/// Generates a deterministic AWS SigV4 presigned `PUT` URL at UTC timestamp `amzDate`.
+pub fun PresignPutAt(cfg: S3Config, bucket: String, key: String, expiresSeconds: I64, amzDate: String) -> String ! String {
+	let empty: List[QueryParam] = []
+	PresignUrlAt(cfg, "PUT", bucket, key, empty, expiresSeconds, amzDate)
+}
+
+// --- Pure-Lin S3 XML Parser (`ListBucketResult` & `Error`) ---
+
+/// Metadata for a single object returned by S3 `ListObjectsV2`.
+pub struct ObjectInfo {
+	pub key: String
+	pub lastModified: String
+	pub etag: String
+	pub size: I64
+	pub storageClass: String
+}
+
+/// Parsed response for S3 `ListObjectsV2` (`<ListBucketResult>`).
+pub struct ListObjectsResult {
+	pub name: String
+	pub prefix: String
+	pub delimiter: String
+	pub keyCount: I64
+	pub maxKeys: I64
+	pub isTruncated: Bool
+	pub continuationToken: String
+	pub nextContinuationToken: String
+	pub contents: List[ObjectInfo]
+	pub commonPrefixes: List[String]
+}
+
+/// Parsed S3 XML error payload (`<Error>`).
+pub struct S3Error {
+	pub statusCode: I64
+	pub code: String
+	pub message: String
+	pub resource: String
+	pub requestId: String
+	pub hostId: String
+}
+
+def S3Error: ToString {
+	pub fun ToString(self) -> String {
+		let sb = StringBuilder.New()
+		sb.Append("s3 error (HTTP ")
+		sb.AppendI64(self.statusCode)
+		if self.code != "" {
+			sb.Append(" ")
+			sb.Append(self.code)
+		}
+		sb.Append("): ")
+		if self.message != "" {
+			sb.Append(self.message)
+		} else {
+			sb.Append("request failed")
+		}
+		if self.requestId != "" {
+			sb.Append(" [RequestId=")
+			sb.Append(self.requestId)
+			sb.Append("]")
+		}
+		sb.Build()
+	}
+}
+
+fun AppendUtf8CodePoint(sb: StringBuilder, cp: I64) {
+	if cp < 0 { return }
+	if cp <= 0x7F {
+		sb.AppendByte(cp as U8)
+	} else if cp <= 0x7FF {
+		sb.AppendByte((0xC0 | cp >> 6) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else if cp <= 0xFFFF {
+		sb.AppendByte((0xE0 | cp >> 12) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else if cp <= 0x10FFFF {
+		sb.AppendByte((0xF0 | cp >> 18) as U8)
+		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	}
+}
+
+fun ParseHexI64(s: String) -> ?I64 {
+	if s.Len() == 0 { return .None }
+	let maxI64: I64 = 9223372036854775807
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let c = s.ByteAt(i)
+		var d: I64 = -1
+		if c >= b'0' && c <= b'9' {
+			d = (c - b'0') as I64
+		} else if c >= b'a' && c <= b'f' {
+			d = (c - b'a') as I64 + 10
+		} else if c >= b'A' && c <= b'F' {
+			d = (c - b'A') as I64 + 10
+		}
+		if d < 0 { return .None }
+		if acc > (maxI64 - d) / 16 { return .None }
+		acc = acc * 16 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+/// Unescapes standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#NN;`, `&#xHH;`).
+pub fun XmlUnescape(s: String) -> String {
+	let n = s.Len()
+	// Fast path: skip allocation when no entity marker `&` is present.
+	var firstAmp: I64 = -1
+	var scan: I64 = 0
+	for scan < n {
+		if s.ByteAt(scan) == b'&' {
+			firstAmp = scan
+			break
+		}
+		scan += 1
+	}
+	if firstAmp < 0 { return s }
+
+	let sb = StringBuilder.New()
+	if firstAmp > 0 {
+		sb.Append(s[0..firstAmp])
+	}
+	var i = firstAmp
+	for i < n {
+		if s.ByteAt(i) == b'&' {
+			let semi = FindSubstringFrom(s, ";", i + 1)
+			if semi > i + 1 && semi - i <= 12 {
+				let ent = s[i + 1..semi]
+				if ent == "amp" {
+					sb.AppendByte(b'&')
+					i = semi + 1
+					continue
+				} else if ent == "lt" {
+					sb.AppendByte(b'<')
+					i = semi + 1
+					continue
+				} else if ent == "gt" {
+					sb.AppendByte(b'>')
+					i = semi + 1
+					continue
+				} else if ent == "quot" {
+					sb.AppendByte(b'"')
+					i = semi + 1
+					continue
+				} else if ent == "apos" {
+					sb.AppendByte(b'\'')
+					i = semi + 1
+					continue
+				} else if ent.Len() >= 2 && ent.ByteAt(0) == b'#' {
+					let parsed = if ent.ByteAt(1) == b'x' || ent.ByteAt(1) == b'X' { ParseHexI64(ent[2..ent.Len()]) } else { ParseI64Strict(ent[1..ent.Len()]) }
+					if let .Some(cp) = parsed {
+						AppendUtf8CodePoint(sb, cp)
+						i = semi + 1
+						continue
+					}
+				}
+			}
+		}
+		sb.AppendByte(s.ByteAt(i))
+		i += 1
+	}
+	sb.Build()
+}
+
+// Single-pass XML element cursor helpers.
+// Scans XML elements sequentially without rescanning or allocating `"<"+tag` search strings.
+
+fun IsXmlNameDelimiter(b: U8) -> Bool {
+	b == b'>' || b == b'/' || b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+struct XmlElementSpan {
+	name: String
+	innerStart: I64
+	innerEnd: I64
+	nextPos: I64
+}
+
+fun FindByteFrom(s: String, target: U8, start: I64, end: I64) -> I64 {
+	var i = start
+	for i < end {
+		if s.ByteAt(i) == target { return i }
+		i += 1
+	}
+	-1
+}
+
+/// Scans the next XML element starting at or after `fromPos` within `[fromPos, limit)`.
+/// Handles comments (`<!-- ... -->`), processing instructions (`<? ... ?>`), CDATA, self-closing tags,
+/// and nested elements with the same tag name.
+fun NextXmlElement(xml: String, fromPos: I64, limit: I64) -> ?XmlElementSpan {
+	var pos = fromPos
+	for pos < limit {
+		let lt = FindByteFrom(xml, b'<', pos, limit)
+		if lt < 0 || lt + 1 >= limit { return .None }
+		let nextCh = xml.ByteAt(lt + 1)
+		// Skip processing instructions `<?...?>`
+		if nextCh == b'?' {
+			let piEnd = FindSubstringFrom(xml, "?>", lt + 2)
+			if piEnd < 0 || piEnd + 2 > limit { return .None }
+			pos = piEnd + 2
+			continue
+		}
+		// Skip comments `<!--...-->` or declarations `<!...>`
+		if nextCh == b'!' {
+			if lt + 4 <= limit && xml[lt..lt + 4] == "<!--" {
+				let cEnd = FindSubstringFrom(xml, "-->", lt + 4)
+				if cEnd < 0 || cEnd + 3 > limit { return .None }
+				pos = cEnd + 3
+				continue
+			}
+			let gtDecl = FindByteFrom(xml, b'>', lt + 2, limit)
+			if gtDecl < 0 { return .None }
+			pos = gtDecl + 1
+			continue
+		}
+		// Unexpected closing tag inside current scope: stop scanning siblings
+		if nextCh == b'/' { return .None }
+
+		// Parse element name
+		var nameEnd = lt + 1
+		for nameEnd < limit && !IsXmlNameDelimiter(xml.ByteAt(nameEnd)) {
+			nameEnd += 1
+		}
+		if nameEnd == lt + 1 {
+			pos = lt + 1
+			continue
+		}
+		let name = xml[lt + 1..nameEnd]
+		let gt = FindByteFrom(xml, b'>', nameEnd, limit)
+		if gt < 0 { return .None }
+
+		// Self-closing `<Tag .../>`
+		if gt > nameEnd && xml.ByteAt(gt - 1) == b'/' {
+			return .Some(XmlElementSpan{
+				name: name
+				innerStart: gt
+				innerEnd: gt
+				nextPos: gt + 1
+			})
+		}
+
+		// Scan forward tracking depth of identical tag names until matching `</Name>`
+		let innerStart = gt + 1
+		var scan = innerStart
+		var depth: I64 = 1
+		for scan < limit {
+			let nextLt = FindByteFrom(xml, b'<', scan, limit)
+			if nextLt < 0 || nextLt + 1 >= limit { return .None }
+			let c1 = xml.ByteAt(nextLt + 1)
+			if c1 == b'!' {
+				if nextLt + 4 <= limit && xml[nextLt..nextLt + 4] == "<!--" {
+					let cEnd = FindSubstringFrom(xml, "-->", nextLt + 4)
+					if cEnd < 0 || cEnd + 3 > limit { return .None }
+					scan = cEnd + 3
+					continue
+				}
+				let g = FindByteFrom(xml, b'>', nextLt + 2, limit)
+				if g < 0 { return .None }
+				scan = g + 1
+				continue
+			}
+			if c1 == b'?' {
+				let pEnd = FindSubstringFrom(xml, "?>", nextLt + 2)
+				if pEnd < 0 || pEnd + 2 > limit { return .None }
+				scan = pEnd + 2
+				continue
+			}
+			if c1 == b'/' {
+				var closeNameEnd = nextLt + 2
+				for closeNameEnd < limit && !IsXmlNameDelimiter(xml.ByteAt(closeNameEnd)) {
+					closeNameEnd += 1
+				}
+				let closeGt = FindByteFrom(xml, b'>', closeNameEnd, limit)
+				if closeGt < 0 { return .None }
+				if closeNameEnd - (nextLt + 2) == name.Len() && xml[nextLt + 2..closeNameEnd] == name {
+					depth -= 1
+					if depth == 0 {
+						return .Some(XmlElementSpan{
+							name: name
+							innerStart: innerStart
+							innerEnd: nextLt
+							nextPos: closeGt + 1
+						})
+					}
+				}
+				scan = closeGt + 1
+				continue
+			}
+			var openNameEnd = nextLt + 1
+			for openNameEnd < limit && !IsXmlNameDelimiter(xml.ByteAt(openNameEnd)) {
+				openNameEnd += 1
+			}
+			let openGt = FindByteFrom(xml, b'>', openNameEnd, limit)
+			if openGt < 0 { return .None }
+			let selfClosing = openGt > openNameEnd && xml.ByteAt(openGt - 1) == b'/'
+			if !selfClosing && openNameEnd - (nextLt + 1) == name.Len() && xml[nextLt + 1..openNameEnd] == name {
+				depth += 1
+			}
+			scan = openGt + 1
+		}
+		return .None
+	}
+	.None
+}

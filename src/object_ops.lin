@@ -1,0 +1,325 @@
+@file:When(BuildTarget.HAS_NET)
+
+import std.http
+
+import std.io
+
+import std.net
+
+import std.time
+
+import tls
+
+def S3Client {
+	fun DoSignedRequestRaw(self, method: String, bucket: String, key: String, query: List[QueryParam], extraHeaders: Map[String, String], bodyBytes: List[U8], bodyStrOpt: ?String) -> RawHttpResponse ! String {
+		let upperMethod = try ValidateHttpMethod(method)
+		let target = try ResolveRequestTarget(self.config, bucket, key)
+		let amzDate = NowAmzDate()
+		let bodyLen = match bodyStrOpt {
+			.Some(s) => s.Len()
+			.None => bodyBytes.Len()
+		}
+		let payloadHash = if bodyLen == 0 {
+			EMPTY_SHA256_HEX
+		} else {
+			match bodyStrOpt {
+				.Some(s) => Sha256Hex(s)
+				.None => Sha256HexBytes(bodyBytes)
+			}
+		}
+
+		try ValidateRequestHeaders(extraHeaders)
+		let reqHeaders: Map[String, String] = [:]
+		let extraKeys = extraHeaders.Keys()
+		var i: I64 = 0
+		for i < extraKeys.Len() {
+			let k = extraKeys[i]
+			reqHeaders.Set(k, extraHeaders.GetOr(k, ""))
+			i += 1
+		}
+		reqHeaders.Set("Host", target.hostHeader)
+		try ValidateRequestHeaders(reqHeaders)
+
+		// Compute canonical query string once and reuse it for both signing and request target.
+		let canonQuery = CanonicalQueryString(query)
+		let signed = try SignRequestPrecomputed(SigV4Request{
+			method: upperMethod
+			path: target.rawPath
+			query: query
+			headers: reqHeaders
+			payloadHash: payloadHash
+			accessKey: self.config.accessKey
+			secretKey: self.config.secretKey
+			sessionToken: self.config.sessionToken
+			region: self.config.region
+			service: self.config.service
+			amzDate: amzDate
+		}, target.encodedPath, canonQuery)
+
+		let reqTarget = if canonQuery != "" { target.encodedPath + "?" + canonQuery } else { target.encodedPath }
+		let fullUrl = if canonQuery != "" { target.baseUrl + "?" + canonQuery } else { target.baseUrl }
+		try ValidateRequestHeaders(signed.headers)
+
+		if target.scheme == "https" {
+			let tlsBody = match bodyStrOpt {
+				.Some(s) => StringToBytes(s)
+				.None => bodyBytes
+			}
+			return SendHttpsTlsRaw(self.config, upperMethod, fullUrl, signed.headers, tlsBody, self.timeoutMs)
+		}
+
+		let headStr = BuildPlainHttpHeadWire(upperMethod, reqTarget, signed.headers, bodyLen, self.keepAlive)
+
+		// Attempt keep-alive reuse once; fall back to a fresh TCP connection only when it is
+		// safe to replay the request (zero bytes sent, or read-only idempotent methods).
+		if self.keepAlive {
+			if let .Some(pooled) = self.TakePooledConn(target.host, target.port) {
+				var reusedConn = pooled.conn
+				reusedConn.SetWriteTimeout(time.Duration.FromMillis(if self.timeoutMs > 0 { self.timeoutMs } else { DEFAULT_TIMEOUT_MS }))
+				var attempt = TrySendAllTcp(reusedConn, headStr)
+				if attempt.err == "" && bodyLen > 0 {
+					let bodyAttempt = match bodyStrOpt {
+						.Some(s) => TrySendAllTcp(reusedConn, s)
+						.None => TrySendAllTcpBytes(reusedConn, bodyBytes)
+					}
+					attempt = SendAttempt{ sent: attempt.sent + bodyAttempt.sent; err: bodyAttempt.err }
+				}
+				if attempt.err == "" {
+					match ReadHttpResponseRaw(var reusedConn, pooled.leftover, upperMethod == "HEAD", self.timeoutMs) {
+						.Ok(pair) => {
+							if pair.0.keepAliveOk {
+								self.PutPooledConn(PooledTcpConn{
+									host: target.host
+									port: target.port
+									conn: reusedConn
+									leftover: pair.1
+								})
+							} else {
+								reusedConn.Close()
+							}
+							return .Ok(pair.0)
+						}
+						.Err(e) => {
+							reusedConn.Close()
+							// Request bytes already reached the server; never transparently replay
+							// non-safe methods (PUT/POST/PATCH/DELETE) on a fresh connection.
+							if !SafeToRetryAfterReuse(upperMethod) { return .Err(e) }
+						}
+					}
+				} else {
+					reusedConn.Close()
+					if attempt.sent > 0 && !SafeToRetryAfterReuse(upperMethod) {
+						return .Err(attempt.err)
+					}
+				}
+			}
+		}
+
+		let effectiveTimeout = time.Duration.FromMillis(if self.timeoutMs > 0 { self.timeoutMs } else { DEFAULT_TIMEOUT_MS })
+		let ips = match net.Resolve(target.host) {
+			.Ok(addrs) => addrs
+			.Err(e) => return .Err(e.message)
+		}
+		if ips.Len() == 0 { return .Err("s3: failed to resolve host: " + target.host) }
+		let remoteAddr = net.SocketAddr.New(ips[0], target.port as U16)
+		var conn = match net.TcpStream.ConnectWith(remoteAddr, net.ConnectOptions{ timeout: effectiveTimeout; noDelay: true }) {
+			.Ok(c) => c
+			.Err(e) => return .Err(e.message)
+		}
+		conn.SetWriteTimeout(effectiveTimeout)
+
+		if let .Err(e) = SendAllTcp(conn, headStr) {
+			conn.Close()
+			return .Err(e)
+		}
+		if bodyLen > 0 {
+			let bodySendRes = match bodyStrOpt {
+				.Some(s) => SendAllTcp(conn, s)
+				.None => SendAllTcpBytes(conn, bodyBytes)
+			}
+			if let .Err(e) = bodySendRes {
+				conn.Close()
+				return .Err(e)
+			}
+		}
+		let emptyInit: List[U8] = []
+		match ReadHttpResponseRaw(var conn, emptyInit, upperMethod == "HEAD", self.timeoutMs) {
+			.Ok(pair) => {
+				if self.keepAlive && pair.0.keepAliveOk {
+					self.PutPooledConn(PooledTcpConn{
+						host: target.host
+						port: target.port
+						conn: conn
+						leftover: pair.1
+					})
+				} else {
+					conn.Close()
+				}
+				.Ok(pair.0)
+			}
+			.Err(e) => {
+				conn.Close()
+				.Err(e)
+			}
+		}
+	}
+
+	/// Signs and executes an S3 HTTP/HTTPS request, returning the raw `std.http.Response`.
+	pub fun DoSignedRequest(self, method: String, bucket: String, key: String, query: List[QueryParam], extraHeaders: Map[String, String], body: String) -> http.Response ! String {
+		let emptyBytes: List[U8] = []
+		let raw = try self.DoSignedRequestRaw(method, bucket, key, query, extraHeaders, emptyBytes, .Some(body))
+		.Ok(http.Response{
+			status: raw.status
+			statusText: raw.statusText
+			headers: raw.headers
+			body: BytesToString(raw.body)
+		})
+	}
+
+	/// Downloads an object from `bucket`/`key` (`GET`) as a `String`.
+	pub fun GetObject(self, bucket: String, key: String) -> GetObjectOutput ! String {
+		let emptyQ: List[QueryParam] = []
+		let emptyH: Map[String, String] = [:]
+		let emptyB: List[U8] = []
+		let resp = try self.DoSignedRequestRaw("GET", bucket, key, emptyQ, emptyH, emptyB, .Some(""))
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3RawError(resp))
+		}
+		let bodyStr = BytesToString(resp.body)
+		let cl = ParseI64Strict(resp.lowerHeaders.GetOr("content-length", "")) ?? bodyStr.Len()
+		.Ok(GetObjectOutput{
+			body: bodyStr
+			contentType: resp.lowerHeaders.GetOr("content-type", "")
+			etag: resp.lowerHeaders.GetOr("etag", "")
+			contentLength: cl
+			lastModified: resp.lowerHeaders.GetOr("last-modified", "")
+			headers: resp.headers
+		})
+	}
+
+	/// Downloads a binary object from `bucket`/`key` (`GET`) as lossless `List[U8]`.
+	pub fun GetObjectBytes(self, bucket: String, key: String) -> GetObjectBytesOutput ! String {
+		let emptyQ: List[QueryParam] = []
+		let emptyH: Map[String, String] = [:]
+		let emptyB: List[U8] = []
+		let resp = try self.DoSignedRequestRaw("GET", bucket, key, emptyQ, emptyH, emptyB, .Some(""))
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3RawError(resp))
+		}
+		let cl = ParseI64Strict(resp.lowerHeaders.GetOr("content-length", "")) ?? resp.body.Len()
+		.Ok(GetObjectBytesOutput{
+			body: resp.body
+			contentType: resp.lowerHeaders.GetOr("content-type", "")
+			etag: resp.lowerHeaders.GetOr("etag", "")
+			contentLength: cl
+			lastModified: resp.lowerHeaders.GetOr("last-modified", "")
+			headers: resp.headers
+		})
+	}
+
+	/// Uploads `body` to `bucket`/`key` (`PUT`) with optional `contentType` (defaults to `application/octet-stream`).
+	pub fun PutObject(self, bucket: String, key: String, body: String, contentType: String) -> PutObjectOutput ! String {
+		let emptyQ: List[QueryParam] = []
+		let hdrs: Map[String, String] = [:]
+		let ct = if contentType == "" { "application/octet-stream" } else { contentType }
+		hdrs.Set("Content-Type", ct)
+		let emptyB: List[U8] = []
+		let resp = try self.DoSignedRequestRaw("PUT", bucket, key, emptyQ, hdrs, emptyB, .Some(body))
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3RawError(resp))
+		}
+		.Ok(PutObjectOutput{ etag: resp.lowerHeaders.GetOr("etag", ""); headers: resp.headers })
+	}
+
+	/// Uploads raw binary `body` bytes (`List[U8]`) to `bucket`/`key` (`PUT`) with optional `contentType`.
+	pub fun PutObjectBytes(self, bucket: String, key: String, body: List[U8], contentType: String) -> PutObjectOutput ! String {
+		let emptyQ: List[QueryParam] = []
+		let hdrs: Map[String, String] = [:]
+		let ct = if contentType == "" { "application/octet-stream" } else { contentType }
+		hdrs.Set("Content-Type", ct)
+		let resp = try self.DoSignedRequestRaw("PUT", bucket, key, emptyQ, hdrs, body, .None)
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3RawError(resp))
+		}
+		.Ok(PutObjectOutput{ etag: resp.lowerHeaders.GetOr("etag", ""); headers: resp.headers })
+	}
+
+	/// Fetches object metadata without downloading the body (`HEAD`).
+	pub fun HeadObject(self, bucket: String, key: String) -> HeadObjectOutput ! String {
+		let emptyQ: List[QueryParam] = []
+		let emptyH: Map[String, String] = [:]
+		let emptyB: List[U8] = []
+		let resp = try self.DoSignedRequestRaw("HEAD", bucket, key, emptyQ, emptyH, emptyB, .Some(""))
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3RawError(resp))
+		}
+		let cl = ParseI64Strict(resp.lowerHeaders.GetOr("content-length", "")) ?? 0
+		.Ok(HeadObjectOutput{
+			contentType: resp.lowerHeaders.GetOr("content-type", "")
+			etag: resp.lowerHeaders.GetOr("etag", "")
+			contentLength: cl
+			lastModified: resp.lowerHeaders.GetOr("last-modified", "")
+			headers: resp.headers
+		})
+	}
+
+	/// Deletes an object from `bucket`/`key` (`DELETE`).
+	pub fun DeleteObject(self, bucket: String, key: String) -> Unit ! String {
+		let emptyQ: List[QueryParam] = []
+		let emptyH: Map[String, String] = [:]
+		let emptyB: List[U8] = []
+		let resp = try self.DoSignedRequestRaw("DELETE", bucket, key, emptyQ, emptyH, emptyB, .Some(""))
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3RawError(resp))
+		}
+		.Ok(.())
+	}
+
+	/// Lists objects in `bucket` using S3 `ListObjectsV2` (`list-type=2`).
+	pub fun ListObjectsV2(self, bucket: String, prefix: String, delimiter: String, maxKeys: I64, continuationToken: String) -> ListObjectsResult ! String {
+		let query: List[QueryParam] = [QueryParam.New("list-type", "2")]
+		if prefix != "" {
+			query.Push(QueryParam.New("prefix", prefix))
+		}
+		if delimiter != "" {
+			query.Push(QueryParam.New("delimiter", delimiter))
+		}
+		if maxKeys > 0 {
+			query.Push(QueryParam.New("max-keys", maxKeys.ToString()))
+		}
+		if continuationToken != "" {
+			query.Push(QueryParam.New("continuation-token", continuationToken))
+		}
+		let emptyH: Map[String, String] = [:]
+		let emptyB: List[U8] = []
+		let resp = try self.DoSignedRequestRaw("GET", bucket, "", query, emptyH, emptyB, .Some(""))
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3RawError(resp))
+		}
+		ParseListObjectsV2Xml(BytesToString(resp.body))
+	}
+
+	/// Creates a new bucket (`PUT /<bucket>`).
+	pub fun CreateBucket(self, bucket: String) -> Unit ! String {
+		let emptyQ: List[QueryParam] = []
+		let emptyH: Map[String, String] = [:]
+		let emptyB: List[U8] = []
+		let resp = try self.DoSignedRequestRaw("PUT", bucket, "", emptyQ, emptyH, emptyB, .Some(""))
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3RawError(resp))
+		}
+		.Ok(.())
+	}
+
+	/// Deletes an empty bucket (`DELETE /<bucket>`).
+	pub fun DeleteBucket(self, bucket: String) -> Unit ! String {
+		let emptyQ: List[QueryParam] = []
+		let emptyH: Map[String, String] = [:]
+		let emptyB: List[U8] = []
+		let resp = try self.DoSignedRequestRaw("DELETE", bucket, "", emptyQ, emptyH, emptyB, .Some(""))
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(FormatS3RawError(resp))
+		}
+		.Ok(.())
+	}
+}

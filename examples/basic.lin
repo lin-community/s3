@@ -1,0 +1,6 @@
+import s3
+
+pub fun Main() -> I64 {
+	Println("s3 amzDate=" + s3.NowAmzDate())
+	0
+}

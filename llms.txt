@@ -1,0 +1,83 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+Networked S3-compatible HTTP/HTTPS client (`S3Client`) built on `std.net` and `std.http`.
+- `pub fun NowAmzDate() -> String` — Returns the current UTC wall-clock timestamp formatted for AWS SigV4 (`YYYYMMDDTHHMMSSZ`).
+- `pub struct GetObjectOutput { pub body: String pub contentType: String pub etag: String pub contentLength: I64 pub lastModified: String pub headers: Map[String,String] }` — Output returned by `S3Client.GetObject` (UTF-8 / string body).
+- `pub struct GetObjectBytesOutput { pub body: List[U8] pub contentType: String pub etag: String pub contentLength: I64 pub lastModified: String pub headers: Map[String,String] }` — Output returned by `S3Client.GetObjectBytes` (lossless raw binary `List[U8]` body).
+- `pub struct PutObjectOutput { pub etag: String pub headers: Map[String,String] }` — Output returned by `S3Client.PutObject` and `S3Client.PutObjectBytes`.
+- `pub struct HeadObjectOutput { pub contentType: String pub etag: String pub contentLength: I64 pub lastModified: String pub headers: Map[String,String] }` — Output returned by `S3Client.HeadObject`.
+- `pub struct S3Client { pub config: S3Config pub timeoutMs: I64 /* private fields */ }`
+- `pub fun S3Client.New(config: S3Config) -> S3Client` — High-level S3-compatible object storage client supporting AWS S3, MinIO, Cloudflare R2, and Aliyun OSS.
+- `pub fun S3Client.WithTimeoutMs(self, timeoutMs: I64) -> S3Client` — Returns a copy of this client configured with `timeoutMs` milliseconds for socket/TLS I/O.
+- `pub fun S3Client.WithKeepAlive(self, enabled: Bool) -> S3Client` — Returns a copy of this client with HTTP/1.1 keep-alive connection pooling enabled or disabled.
+- `pub fun S3Client.WithRootCaPem(self, pem: String) -> S3Client` — Returns a copy of this client using a custom PEM-encoded TLS root CA bundle for HTTPS requests.
+- `pub fun S3Client.Close(self)` — Closes and clears all idle keep-alive TCP connections held by this client.
+- `pub fun S3Client.PresignGet(self, bucket: String, key: String, expiresSeconds: I64) -> Result[String,String]` — Generates an AWS SigV4 presigned `GET` URL valid for `expiresSeconds` (1..604800).
+- `pub fun S3Client.PresignPut(self, bucket: String, key: String, expiresSeconds: I64) -> Result[String,String]` — Generates an AWS SigV4 presigned `PUT` URL valid for `expiresSeconds` (1..604800).
+- `pub fun S3Client.DoSignedRequest(self, method: String, bucket: String, key: String, query: List[QueryParam], extraHeaders: Map[String,String], body: String) -> Result[http.Response,String]` — Signs and executes an S3 HTTP/HTTPS request, returning the raw `std.http.Response`.
+- `pub fun S3Client.GetObject(self, bucket: String, key: String) -> Result[GetObjectOutput,String]` — Downloads an object from `bucket`/`key` (`GET`) as a `String`.
+- `pub fun S3Client.GetObjectBytes(self, bucket: String, key: String) -> Result[GetObjectBytesOutput,String]` — Downloads a binary object from `bucket`/`key` (`GET`) as lossless `List[U8]`.
+- `pub fun S3Client.PutObject(self, bucket: String, key: String, body: String, contentType: String) -> Result[PutObjectOutput,String]` — Uploads `body` to `bucket`/`key` (`PUT`) with optional `contentType` (defaults to `application/octet-stream`).
+- `pub fun S3Client.PutObjectBytes(self, bucket: String, key: String, body: List[U8], contentType: String) -> Result[PutObjectOutput,String]` — Uploads raw binary `body` bytes (`List[U8]`) to `bucket`/`key` (`PUT`) with optional `contentType`.
+- `pub fun S3Client.HeadObject(self, bucket: String, key: String) -> Result[HeadObjectOutput,String]` — Fetches object metadata without downloading the body (`HEAD`).
+- `pub fun S3Client.DeleteObject(self, bucket: String, key: String) -> Result[Unit,String]` — Deletes an object from `bucket`/`key` (`DELETE`).
+- `pub fun S3Client.ListObjectsV2(self, bucket: String, prefix: String, delimiter: String, maxKeys: I64, continuationToken: String) -> Result[ListObjectsResult,String]` — Lists objects in `bucket` using S3 `ListObjectsV2` (`list-type=2`).
+- `pub fun S3Client.CreateBucket(self, bucket: String) -> Result[Unit,String]` — Creates a new bucket (`PUT /<bucket>`).
+- `pub fun S3Client.DeleteBucket(self, bucket: String) -> Result[Unit,String]` — Deletes an empty bucket (`DELETE /<bucket>`).
+- `pub struct RequestTarget { pub scheme: String pub host: String pub port: I64 pub hostHeader: String pub rawPath: String pub encodedPath: String pub baseUrl: String }` — Resolved HTTP target for an S3 bucket/object operation.
+- `pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Result[RequestTarget,String]` — Resolves an `S3Config`, `bucket`, and `key` into a concrete HTTP target (path-style or virtual-hosted-style).
+- `pub fun PresignUrlAt(cfg: S3Config, method: String, bucket: String, key: String, extraQuery: List[QueryParam], expiresSeconds: I64, amzDate: String) -> Result[String,String]` — Generates an AWS SigV4 presigned URL at explicit UTC timestamp `amzDate` (`YYYYMMDDTHHMMSSZ`).
+- `pub fun PresignGetAt(cfg: S3Config, bucket: String, key: String, expiresSeconds: I64, amzDate: String) -> Result[String,String]` — Generates a deterministic AWS SigV4 presigned `GET` URL at UTC timestamp `amzDate`.
+- `pub fun PresignPutAt(cfg: S3Config, bucket: String, key: String, expiresSeconds: I64, amzDate: String) -> Result[String,String]` — Generates a deterministic AWS SigV4 presigned `PUT` URL at UTC timestamp `amzDate`.
+- `pub struct ObjectInfo { pub key: String pub lastModified: String pub etag: String pub size: I64 pub storageClass: String }` — Metadata for a single object returned by S3 `ListObjectsV2`.
+- `pub struct ListObjectsResult { pub name: String pub prefix: String pub delimiter: String pub keyCount: I64 pub maxKeys: I64 pub isTruncated: Bool pub continuationToken: String pub nextContinuationToken: String pub contents: List[ObjectInfo] pub commonPrefixes: List[String] }` — Parsed response for S3 `ListObjectsV2` (`<ListBucketResult>`).
+- `pub struct S3Error { pub statusCode: I64 pub code: String pub message: String pub resource: String pub requestId: String pub hostId: String }` — Parsed S3 XML error payload (`<Error>`).
+- `pub fun S3Error.ToString(self) -> String`
+- `pub fun XmlUnescape(s: String) -> String` — Unescapes standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#NN;`, `&#xHH;`).
+- `pub const SIGV4_ALGORITHM: String` — AWS Signature Version 4 algorithm identifier.
+- `pub const DEFAULT_SERVICE: String` — Default AWS service identifier for S3-compatible object storage.
+- `pub const UNSIGNED_PAYLOAD: String` — Payload hash constant for unsigned/streaming payloads and presigned URLs.
+- `pub const EMPTY_SHA256_HEX: String` — SHA-256 hex digest of the empty string `""`.
+- `pub const MAX_PRESIGN_EXPIRES: I64` — Maximum presigned URL validity duration allowed by AWS SigV4 (7 days = 604800 seconds).
+- `pub fun BytesToHex(bytes: List[U8]) -> String` — Encodes raw bytes as a lowercase hexadecimal string via `std.encoding`.
+- `pub fun Sha256Hex(data: String) -> String` — Computes the lowercase hex SHA-256 digest of `data` via `std.crypto`.
+- `pub fun Sha256HexBytes(data: List[U8]) -> String` — Computes the lowercase hex SHA-256 digest of raw bytes `data` via `std.crypto`.
+- `pub fun HmacSha256Bytes(key: List[U8], msg: String) -> List[U8]` — Computes RFC 2104 HMAC-SHA256 of `msg` using raw `key` bytes (returns 32 bytes).
+- `pub fun HmacSha256Hex(key: List[U8], msg: String) -> String` — Computes RFC 2104 HMAC-SHA256 of `msg` using raw `key` bytes as a 64-char lowercase hex string.
+- `pub fun FormatAmzDate(unixSeconds: I64) -> String` — Converts a Unix UTC timestamp in seconds into AWS ISO-8601 basic format (`YYYYMMDDTHHMMSSZ`).
+- `pub fun UriEncode(input: String, encodeSlash: Bool) -> String` — Percent-encodes `input` per AWS SigV4 / RFC 3986 rules (uppercase `%XX`).
+- `pub fun CanonicalUri(path: String) -> String` — Canonicalizes an S3 URI path (ensuring leading `/` and RFC 3986 encoding each segment without encoding `/`).
+- `pub struct QueryParam { pub key: String pub value: String }` — A single URL query parameter key-value pair.
+- `pub fun QueryParam.New(key: String, value: String) -> QueryParam` — Constructs a `QueryParam`.
+- `pub fun CanonicalQueryString(params: List[QueryParam]) -> String` — Encodes and sorts `params` into an AWS SigV4 Canonical Query String (`k1=v1&k2=v2`).
+- `pub struct SigV4Request { pub method: String pub path: String pub query: List[QueryParam] pub headers: Map[String,String] pub payloadHash: String pub accessKey: String pub secretKey: String pub sessionToken: String pub region: String pub service: String pub amzDate: String }` — Input parameters for AWS Signature Version 4 request signing.
+- `pub struct SigV4Result { pub canonicalRequest: String pub stringToSign: String pub credentialScope: String pub signedHeaders: String pub signature: String pub authorizationHeader: String pub amzDate: String pub payloadHash: String pub headers: Map[String,String] }` — Complete AWS SigV4 signing artifacts for inspecting, verifying, or transmitting signed requests.
+- `pub fun DeriveSigningKey(secretKey: String, dateStamp: String, region: String, service: String) -> List[U8]` — Derives the 32-byte AWS SigV4 signing key (`HMAC("AWS4"+secret -> date -> region -> service -> "aws4_request")`).
+- `pub fun SignRequest(req: SigV4Request) -> Result[SigV4Result,String]` — Signs an HTTP request using AWS Signature Version 4 (`Authorization` header mode).
+- `pub fun ValidateBucketName(bucket: String) -> Result[Unit,String]` — Validates an S3 bucket name against S3 naming rules.
+- `pub struct S3Config { pub endpoint: String pub region: String pub accessKey: String pub secretKey: String pub sessionToken: String pub pathStyle: Bool pub service: String pub rootCaPem: String }` — S3-compatible object storage endpoint & credential configuration.
+- `pub fun S3Config.New(endpoint: String, region: String, accessKey: String, secretKey: String) -> S3Config` — Creates a generic `S3Config` targeting `endpoint` (defaults to path-style `false`, service `"s3"`).
+- `pub fun S3Config.Aws(region: String, accessKey: String, secretKey: String) -> S3Config` — Creates an `S3Config` for AWS S3 (`https://s3.<region>.amazonaws.com`, virtual-hosted style).
+- `pub fun S3Config.Minio(endpoint: String, accessKey: String, secretKey: String) -> S3Config` — Creates an `S3Config` for MinIO (path-style addressing, default region `"us-east-1"`).
+- `pub fun S3Config.R2(accountId: String, accessKey: String, secretKey: String) -> S3Config` — Creates an `S3Config` for Cloudflare R2 (`https://<accountId>.r2.cloudflarestorage.com`, region `"auto"`, path-style).
+- `pub fun S3Config.AliyunOss(region: String, accessKey: String, secretKey: String) -> S3Config` — Creates an `S3Config` for Aliyun OSS S3-compatible endpoint (`https://oss-<region>.aliyuncs.com`, virtual-hosted style).
+- `pub fun S3Config.WithSessionToken(self, token: String) -> S3Config` — Returns a copy of this config with a temporary STS `sessionToken`.
+- `pub fun S3Config.WithPathStyle(self, pathStyle: Bool) -> S3Config` — Returns a copy of this config with explicit `pathStyle` routing (`true` for path-style, `false` for virtual-hosted).
+- `pub fun S3Config.WithRootCaPem(self, pem: String) -> S3Config` — Returns a copy of this config with a custom PEM-encoded TLS root CA bundle.
+- `pub fun ParseListObjectsV2Xml(xml: String) -> Result[ListObjectsResult,String]` — Parses an S3 `ListObjectsV2` XML response body (`<ListBucketResult>`) in a single O(n) pass.
+- `pub fun ParseErrorXml(xml: String, statusCode: I64) -> Result[S3Error,String]` — Parses an S3 XML `<Error>` response body in a single O(n) pass.
+

@@ -1,0 +1,179 @@
+import crypto
+import hmac
+import std.time
+import std.strings
+
+fun FindRootXmlElement(xml: String, rootTag: String) -> ?XmlElementSpan {
+	var pos: I64 = 0
+	let n = xml.Len()
+	for pos < n {
+		match NextXmlElement(xml, pos, n) {
+			.Some(el) => {
+				if el.name == rootTag { return .Some(el) }
+				pos = el.nextPos
+			}
+			.None => return .None
+		}
+	}
+	.None
+}
+
+fun ParseContentsElement(xml: String, start: I64, end: I64) -> ObjectInfo {
+	var key = ""
+	var lastModified = ""
+	var etag = ""
+	var size: I64 = 0
+	var storageClass = ""
+	var pos = start
+	for pos < end {
+		match NextXmlElement(xml, pos, end) {
+			.Some(el) => {
+				let val = XmlUnescape(xml[el.innerStart..el.innerEnd])
+				if el.name == "Key" {
+					key = val
+				} else if el.name == "LastModified" {
+					lastModified = val
+				} else if el.name == "ETag" {
+					etag = val
+				} else if el.name == "Size" {
+					size = ParseI64Strict(val) ?? 0
+				} else if el.name == "StorageClass" {
+					storageClass = val
+				}
+				pos = el.nextPos
+			}
+			.None => break
+		}
+	}
+	ObjectInfo{
+		key: key
+		lastModified: lastModified
+		etag: etag
+		size: size
+		storageClass: storageClass
+	}
+}
+
+/// Parses an S3 `ListObjectsV2` XML response body (`<ListBucketResult>`) in a single O(n) pass.
+pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! String {
+	let root = match FindRootXmlElement(xml, "ListBucketResult") {
+		.Some(r) => r
+		.None => return .Err("s3: missing <ListBucketResult> element in XML response")
+	}
+
+	var name = ""
+	var prefix = ""
+	var delimiter = ""
+	var keyCount: I64 = 0
+	var maxKeys: I64 = 0
+	var isTruncated = false
+	var continuationToken = ""
+	var nextContinuationToken = ""
+	let contents: List[ObjectInfo] = []
+	let commonPrefixes: List[String] = []
+
+	var pos = root.innerStart
+	let end = root.innerEnd
+	for pos < end {
+		match NextXmlElement(xml, pos, end) {
+			.Some(el) => {
+				if el.name == "Contents" {
+					contents.Push(ParseContentsElement(xml, el.innerStart, el.innerEnd))
+				} else if el.name == "CommonPrefixes" {
+					var cpPos = el.innerStart
+					for cpPos < el.innerEnd {
+						match NextXmlElement(xml, cpPos, el.innerEnd) {
+							.Some(child) => {
+								if child.name == "Prefix" {
+									let p = XmlUnescape(xml[child.innerStart..child.innerEnd])
+									if p != "" {
+										commonPrefixes.Push(p)
+									}
+								}
+								cpPos = child.nextPos
+							}
+							.None => break
+						}
+					}
+				} else {
+					let val = XmlUnescape(xml[el.innerStart..el.innerEnd])
+					if el.name == "Name" {
+						name = val
+					} else if el.name == "Prefix" {
+						prefix = val
+					} else if el.name == "Delimiter" {
+						delimiter = val
+					} else if el.name == "KeyCount" {
+						keyCount = ParseI64Strict(val) ?? 0
+					} else if el.name == "MaxKeys" {
+						maxKeys = ParseI64Strict(val) ?? 0
+					} else if el.name == "IsTruncated" {
+						isTruncated = AsciiToLower(TrimSpaces(val)) == "true"
+					} else if el.name == "ContinuationToken" {
+						continuationToken = val
+					} else if el.name == "NextContinuationToken" {
+						nextContinuationToken = val
+					}
+				}
+				pos = el.nextPos
+			}
+			.None => break
+		}
+	}
+
+	.Ok(ListObjectsResult{
+		name: name
+		prefix: prefix
+		delimiter: delimiter
+		keyCount: keyCount
+		maxKeys: maxKeys
+		isTruncated: isTruncated
+		continuationToken: continuationToken
+		nextContinuationToken: nextContinuationToken
+		contents: contents
+		commonPrefixes: commonPrefixes
+	})
+}
+
+/// Parses an S3 XML `<Error>` response body in a single O(n) pass.
+pub fun ParseErrorXml(xml: String, statusCode: I64) -> S3Error ! String {
+	let root = match FindRootXmlElement(xml, "Error") {
+		.Some(r) => r
+		.None => return .Err("s3: missing <Error> element in XML response")
+	}
+	var code = ""
+	var message = ""
+	var resource = ""
+	var requestId = ""
+	var hostId = ""
+	var pos = root.innerStart
+	let end = root.innerEnd
+	for pos < end {
+		match NextXmlElement(xml, pos, end) {
+			.Some(el) => {
+				let val = XmlUnescape(xml[el.innerStart..el.innerEnd])
+				if el.name == "Code" {
+					code = val
+				} else if el.name == "Message" {
+					message = val
+				} else if el.name == "Resource" {
+					resource = val
+				} else if el.name == "RequestId" {
+					requestId = val
+				} else if el.name == "HostId" {
+					hostId = val
+				}
+				pos = el.nextPos
+			}
+			.None => break
+		}
+	}
+	.Ok(S3Error{
+		statusCode: statusCode
+		code: code
+		message: message
+		resource: resource
+		requestId: requestId
+		hostId: hostId
+	})
+}
