@@ -1,5 +1,3 @@
-import core.sort
-
 import std.crypto
 
 import std.encoding
@@ -20,9 +18,17 @@ fun BuildStringToSign(amzDate: String, credentialScope: String, canonicalRequest
 
 fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: String) -> SigV4Result ! S3Error {
 	try ValidateAmzDate(req.amzDate)
-	let service = if req.service == "" { DEFAULT_SERVICE } else { req.service }
+	let service = if req.service == "" {
+		DEFAULT_SERVICE
+	} else {
+		req.service
+	}
 	let dateStamp = req.amzDate[0..8]
-	let payloadHash = if req.payloadHash == "" { EMPTY_SHA256_HEX } else { req.payloadHash }
+	let payloadHash = if req.payloadHash == "" {
+		EMPTY_SHA256_HEX
+	} else {
+		req.payloadHash
+	}
 	let method = AsciiToUpper(TrimSpaces(req.method))
 	if method == "" {
 		return .Err(S3Error.New(.InvalidInput, "HTTP method cannot be empty"))
@@ -68,11 +74,12 @@ fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: Stri
 	let credentialScope = dateStamp + "/" + req.region + "/" + service + "/aws4_request"
 	let stringToSign = BuildStringToSign(req.amzDate, credentialScope, canonicalRequest)
 
-	var signingKey = DeriveSigningKeyArray(req.secretKey, dateStamp, req.region, service)
+	let signingKey = DeriveSigningKeyArray(req.secretKey, dateStamp, req.region, service)
 	let sigMac = crypto.HmacSha256(signingKey.AsSlice(), stringToSign.Bytes())
 	crypto.Zeroize(signingKey.AsSlice())
 	let signature = encoding.HexEncode(sigMac.AsSlice())
-	let authHeader = SIGV4_ALGORITHM + " Credential=" + req.accessKey + "/" + credentialScope + ",SignedHeaders=" + signedHeaders + ",Signature=" + signature
+	let authHeader = SIGV4_ALGORITHM + " Credential=" + req.accessKey + "/" + credentialScope +
+		",SignedHeaders=" + signedHeaders + ",Signature=" + signature
 
 	hdrs.Set("Authorization", authHeader)
 
@@ -100,13 +107,19 @@ pub fun SignRequest(req: SigV4Request) -> SigV4Result ! S3Error {
 // --- S3 Configuration & URL Routing ---
 
 fun IsBucketLowerAlnum(b: U8) -> Bool {
-	if b >= b'a' && b <= b'z' { return true }
-	if b >= b'0' && b <= b'9' { return true }
+	if b >= b'a' && b <= b'z' {
+		return true
+	}
+	if b >= b'0' && b <= b'9' {
+		return true
+	}
 	false
 }
 
 fun IsBucketNameChar(b: U8) -> Bool {
-	if IsBucketLowerAlnum(b) { return true }
+	if IsBucketLowerAlnum(b) {
+		return true
+	}
 	b == b'-' || b == b'.'
 }
 
@@ -118,14 +131,18 @@ fun IsBucketIpv4Form(bucket: String) -> Bool {
 	for i < bucket.Len() {
 		let b = bucket.ByteAt(i)
 		if b == b'.' {
-			if labelLen == 0 || labelLen > 3 || labelVal > 255 { return false }
+			if labelLen == 0 || labelLen > 3 || labelVal > 255 {
+				return false
+			}
 			dots += 1
 			labelLen = 0
 			labelVal = 0
 		} else if b >= b'0' && b <= b'9' {
 			labelLen += 1
 			labelVal = labelVal * 10 + (b - b'0') as I64
-			if labelLen > 3 || labelVal > 255 { return false }
+			if labelLen > 3 || labelVal > 255 {
+				return false
+			}
 		} else {
 			return false
 		}
@@ -155,7 +172,10 @@ pub fun ValidateBucketName(bucket: String) -> Unit ! S3Error {
 	for i < n {
 		let b = bucket.ByteAt(i)
 		if !IsBucketNameChar(b) {
-			return .Err(S3Error.New(.InvalidInput, "invalid bucket name: only lowercase letters, digits, hyphens, and dots are allowed"))
+			return .Err(S3Error.New(
+				.InvalidInput,
+				"invalid bucket name: only lowercase letters, digits, hyphens, and dots are allowed",
+			))
 		}
 		if b == b'.' && prevDot {
 			return .Err(S3Error.New(.InvalidInput, "invalid bucket name: adjacent dots are not allowed"))
@@ -200,7 +220,11 @@ def S3Config {
 
 	/// Creates an `S3Config` for AWS S3 (`https://s3.<region>.amazonaws.com`, virtual-hosted style).
 	pub fun Aws(region: String, accessKey: String, secretKey: String) -> S3Config {
-		let ep = if region == "us-east-1" { "https://s3.amazonaws.com" } else { "https://s3." + region + ".amazonaws.com" }
+		let ep = if region == "us-east-1" {
+			"https://s3.amazonaws.com"
+		} else {
+			"https://s3." + region + ".amazonaws.com"
+		}
 		S3Config.New(ep, region, accessKey, secretKey)
 	}
 
@@ -211,7 +235,8 @@ def S3Config {
 
 	/// Creates an `S3Config` for Cloudflare R2 (`https://<accountId>.r2.cloudflarestorage.com`, region `"auto"`, path-style).
 	pub fun R2(accountId: String, accessKey: String, secretKey: String) -> S3Config {
-		S3Config.New("https://" + accountId + ".r2.cloudflarestorage.com", "auto", accessKey, secretKey).WithPathStyle(true)
+		S3Config.New("https://" + accountId + ".r2.cloudflarestorage.com", "auto", accessKey, secretKey)
+			.WithPathStyle(true)
 	}
 
 	/// Creates an `S3Config` for Aliyun OSS S3-compatible endpoint (`https://oss-<region>.aliyuncs.com`, virtual-hosted style).

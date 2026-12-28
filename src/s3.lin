@@ -40,7 +40,9 @@ const HEX_UPPER: Slice[U8] = b"0123456789ABCDEF"
 
 fun StringToBytes(s: String) -> List[U8] {
 	let n = s.Len()
-	if n == 0 { return [] }
+	if n == 0 {
+		return []
+	}
 	let out = List[U8].WithCapacity(n)
 	out.AppendSlice(s.Bytes())
 	out
@@ -65,7 +67,7 @@ fun HmacSha256KeyBlockPair(prefix: Slice[U8], suffix: Slice[U8]) -> Array[U8, 64
 		var h = hash.Sha256Hasher.New()
 		h.Update(prefix)
 		h.Update(suffix)
-		var kh = h.Finish()
+		let kh = h.Finish()
 		var i: I64 = 0
 		for i < 32 {
 			block[i] = kh[i]
@@ -100,7 +102,9 @@ pub fun Sha256Hex(data: String) -> String {
 
 /// Computes the lowercase hex SHA-256 digest of raw bytes `data` via `std.crypto`.
 pub fun Sha256HexBytes(data: List[U8]) -> String {
-	if data.Len() == 0 { return EMPTY_SHA256_HEX }
+	if data.Len() == 0 {
+		return EMPTY_SHA256_HEX
+	}
 	let digest = crypto.Sha256(data.AsSlice())
 	encoding.HexEncode(digest.AsSlice())
 }
@@ -191,19 +195,31 @@ fun CompareStrings(a: String, b: String) -> I64 {
 	for i < minLen {
 		let ba = a.ByteAt(i) as I64
 		let bb = b.ByteAt(i) as I64
-		if ba < bb { return -1 }
-		if ba > bb { return 1 }
+		if ba < bb {
+			return -1
+		}
+		if ba > bb {
+			return 1
+		}
 		i += 1
 	}
-	if a.Len() < b.Len() { return -1 }
-	if a.Len() > b.Len() { return 1 }
+	if a.Len() < b.Len() {
+		return -1
+	}
+	if a.Len() > b.Len() {
+		return 1
+	}
 	0
 }
 
 fun CompareStringsOrd(a: String, b: String) -> Ordering {
 	let c = CompareStrings(a, b)
-	if c < 0 { return .Less }
-	if c > 0 { return .Greater }
+	if c < 0 {
+		return .Less
+	}
+	if c > 0 {
+		return .Greater
+	}
 	.Equal
 }
 
@@ -223,8 +239,12 @@ fun SortStrings(items: List[String]) -> List[String] {
 
 fun FindSubstringFrom(s: String, needle: String, start: I64) -> I64 {
 	let nLen = needle.Len()
-	if nLen == 0 { return start }
-	if start < 0 || start + nLen > s.Len() { return -1 }
+	if nLen == 0 {
+		return start
+	}
+	if start < 0 || start + nLen > s.Len() {
+		return -1
+	}
 	let limit = s.Len() - nLen
 	var i = start
 	for i <= limit {
@@ -237,7 +257,9 @@ fun FindSubstringFrom(s: String, needle: String, start: I64) -> I64 {
 			}
 			j += 1
 		}
-		if ok { return i }
+		if ok {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -245,7 +267,9 @@ fun FindSubstringFrom(s: String, needle: String, start: I64) -> I64 {
 
 fun ParseI64Strict(s: String) -> ?I64 {
 	let t = TrimSpaces(s)
-	if t.Len() == 0 { return .None }
+	if t.Len() == 0 {
+		return .None
+	}
 	var neg = false
 	var i: I64 = 0
 	if t.ByteAt(0) == b'-' {
@@ -254,30 +278,38 @@ fun ParseI64Strict(s: String) -> ?I64 {
 	} else if t.ByteAt(0) == b'+' {
 		i = 1
 	}
-	if i >= t.Len() { return .None }
+	if i >= t.Len() {
+		return .None
+	}
 	var acc: I64 = 0
 	for i < t.Len() {
 		let c = t.ByteAt(i)
-		if c < b'0' || c > b'9' { return .None }
+		if c < b'0' || c > b'9' {
+			return .None
+		}
 		acc = acc * 10 + (c - b'0') as I64
 		i += 1
 	}
-	if neg {
-		.Some(-acc)
-	} else {
-		.Some(acc)
-	}
+	if neg { .Some(-acc) } else { .Some(acc) }
 }
 
 fun Pad2(v: I64) -> String {
-	if v < 10 { return "0" + v.ToString() }
+	if v < 10 {
+		return "0" + v.ToString()
+	}
 	v.ToString()
 }
 
 fun Pad4(v: I64) -> String {
-	if v < 10 { return "000" + v.ToString() }
-	if v < 100 { return "00" + v.ToString() }
-	if v < 1000 { return "0" + v.ToString() }
+	if v < 10 {
+		return "000" + v.ToString()
+	}
+	if v < 100 {
+		return "00" + v.ToString()
+	}
+	if v < 1000 {
+		return "0" + v.ToString()
+	}
 	v.ToString()
 }
 
@@ -323,7 +355,8 @@ pub fun FormatAmzDate(unixSeconds: I64) -> String {
 // --- RFC 3986 S3 URI & Query Canonicalization ---
 
 fun IsUnreservedRfc3986(b: U8) -> Bool {
-	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'-' || b == b'_' || b == b'.' || b == b'~'
+	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
+		b == b'-' || b == b'_' || b == b'.' || b == b'~'
 }
 
 /// Percent-encodes `input` per AWS SigV4 / RFC 3986 rules (uppercase `%XX`).
@@ -334,12 +367,12 @@ pub fun UriEncode(input: String, encodeSlash: Bool) -> String {
 	var i: I64 = 0
 	for i < input.Len() {
 		let b = input.ByteAt(i)
-		if IsUnreservedRfc3986(b) || !encodeSlash && b == b'/' {
+		if IsUnreservedRfc3986(b) || (!encodeSlash && b == b'/') {
 			sb.AppendByte(b)
 		} else {
 			let v = b as I64
 			sb.AppendByte(b'%')
-			sb.AppendByte(HEX_UPPER[v >> 4 & 15])
+			sb.AppendByte(HEX_UPPER[(v >> 4) & 15])
 			sb.AppendByte(HEX_UPPER[v & 15])
 		}
 		i += 1
@@ -349,8 +382,14 @@ pub fun UriEncode(input: String, encodeSlash: Bool) -> String {
 
 /// Canonicalizes an S3 URI path (ensuring leading `/` and RFC 3986 encoding each segment without encoding `/`).
 pub fun CanonicalUri(path: String) -> String {
-	if path == "" { return "/" }
-	let normalized = if path.ByteAt(0) == b'/' { path } else { "/" + path }
+	if path == "" {
+		return "/"
+	}
+	let normalized = if path.ByteAt(0) == b'/' {
+		path
+	} else {
+		"/" + path
+	}
 	UriEncode(normalized, false)
 }
 
@@ -369,17 +408,27 @@ def QueryParam {
 
 fun CompareQueryParamOrd(a: QueryParam, b: QueryParam) -> Ordering {
 	let cmpK = CompareStrings(a.key, b.key)
-	if cmpK < 0 { return .Less }
-	if cmpK > 0 { return .Greater }
+	if cmpK < 0 {
+		return .Less
+	}
+	if cmpK > 0 {
+		return .Greater
+	}
 	let cmpV = CompareStrings(a.value, b.value)
-	if cmpV < 0 { return .Less }
-	if cmpV > 0 { return .Greater }
+	if cmpV < 0 {
+		return .Less
+	}
+	if cmpV > 0 {
+		return .Greater
+	}
 	.Equal
 }
 
 /// Encodes and sorts `params` into an AWS SigV4 Canonical Query String (`k1=v1&k2=v2`).
 pub fun CanonicalQueryString(params: List[QueryParam]) -> String {
-	if params.Len() == 0 { return "" }
+	if params.Len() == 0 {
+		return ""
+	}
 	let encoded: List[QueryParam] = []
 	var i: I64 = 0
 	for i < params.Len() {
@@ -439,12 +488,12 @@ pub struct SigV4Result {
 
 /// Derives the stack-allocated 32-byte AWS SigV4 signing key without intermediate heap allocations.
 fun DeriveSigningKeyArray(secretKey: String, dateStamp: String, region: String, service: String) -> Array[U8, 32] {
-	var kSecretBlock = HmacSha256KeyBlockPair("AWS4".Bytes(), secretKey.Bytes())
-	var kDate = crypto.HmacSha256(kSecretBlock.AsSlice(), dateStamp.Bytes())
+	let kSecretBlock = HmacSha256KeyBlockPair("AWS4".Bytes(), secretKey.Bytes())
+	let kDate = crypto.HmacSha256(kSecretBlock.AsSlice(), dateStamp.Bytes())
 	crypto.Zeroize(kSecretBlock.AsSlice())
-	var kRegion = crypto.HmacSha256(kDate.AsSlice(), region.Bytes())
+	let kRegion = crypto.HmacSha256(kDate.AsSlice(), region.Bytes())
 	crypto.Zeroize(kDate.AsSlice())
-	var kService = crypto.HmacSha256(kRegion.AsSlice(), service.Bytes())
+	let kService = crypto.HmacSha256(kRegion.AsSlice(), service.Bytes())
 	crypto.Zeroize(kRegion.AsSlice())
 	let signingKey = crypto.HmacSha256(kService.AsSlice(), "aws4_request".Bytes())
 	crypto.Zeroize(kService.AsSlice())
@@ -500,7 +549,14 @@ fun BuildCanonicalHeaders(headers: Map[String, String]) -> struct(String, String
 	.(canonSb.Build(), signedSb.Build())
 }
 
-fun BuildCanonicalRequest(method: String, canonUri: String, canonQuery: String, canonHeaders: String, signedHeaders: String, payloadHash: String) -> String {
+fun BuildCanonicalRequest(
+	method: String,
+	canonUri: String,
+	canonQuery: String,
+	canonHeaders: String,
+	signedHeaders: String,
+	payloadHash: String,
+) -> String {
 	let crSb = StringBuilder.New()
 	crSb.Append(method)
 	crSb.AppendByte(b'\n')

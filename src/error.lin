@@ -107,7 +107,10 @@ def S3Error {
 
 def S3Error: Eq, ToString {
 	pub fun Eq(self, other: S3Error) -> Bool {
-		self.kind == other.kind && self.statusCode == other.statusCode && self.code == other.code && self.message == other.message && self.resource == other.resource && self.requestId == other.requestId && self.hostId == other.hostId
+		self.kind == other.kind && self.statusCode == other.statusCode &&
+			self.code == other.code && self.message == other.message &&
+			self.resource == other.resource && self.requestId == other.requestId &&
+			self.hostId == other.hostId
 	}
 
 	pub fun ToString(self) -> String {
@@ -144,6 +147,8 @@ fun ClassifyTransportError(msg: String, isTls: Bool) -> S3Error {
 	if lower.Contains("exceed") || lower.Contains("too large") || lower.Contains("limit") {
 		return S3Error.New(.LimitExceeded, msg)
 	}
-	if isTls { return S3Error.New(.Tls, msg) }
+	if isTls {
+		return S3Error.New(.Tls, msg)
+	}
 	S3Error.New(.Io, msg)
 }

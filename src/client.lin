@@ -4,7 +4,6 @@
 
 @file:When(BuildTarget.HAS_NET)
 
-import std.http
 import std.io
 import std.net
 import std.time
@@ -94,7 +93,9 @@ fun GetHeaderCI(headers: Map[String, String], lowerName: String) -> String {
 	var i: I64 = 0
 	for i < keys.Len() {
 		let k = keys[i]
-		if AsciiToLower(TrimSpaces(k)) == lowerName { return headers.GetOr(k, "") }
+		if AsciiToLower(TrimSpaces(k)) == lowerName {
+			return headers.GetOr(k, "")
+		}
 		i += 1
 	}
 	""
@@ -106,14 +107,18 @@ fun AppendStringBytes(dst: List[U8], s: String) {
 
 fun SliceBytesToList(src: List[U8], start: I64, end: I64) -> List[U8] {
 	let n = end - start
-	if n <= 0 { return [] }
+	if n <= 0 {
+		return []
+	}
 	let out = List[U8].WithCapacity(n)
 	out.AppendSlice(src.AsSlice()[start..end])
 	out
 }
 
 fun SliceBytesToString(src: List[U8], start: I64, end: I64) -> String {
-	if end <= start { return "" }
+	if end <= start {
+		return ""
+	}
 	String.FromBytes(src.AsSlice()[start..end])
 }
 
@@ -135,7 +140,9 @@ fun FindCrlfBytes(buf: List[U8], fromPos: I64) -> I64 {
 	var i = if fromPos < 0 { 0 } else { fromPos }
 	let limit = n - 2
 	for i <= limit {
-		if buf[i] == b'\r' && buf[i + 1] == b'\n' { return i }
+		if buf[i] == b'\r' && buf[i + 1] == b'\n' {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -160,7 +167,9 @@ fun DecodeChunkedBodyBytes(raw: List[U8], startPos: I64) -> List[U8] ! S3Error {
 			.None => return .Err(S3Error.New(.Protocol, "invalid chunk size in chunked response"))
 		}
 		pos = crlf + 2
-		if chunkSize == 0 { break }
+		if chunkSize == 0 {
+			break
+		}
 		if pos + chunkSize > n {
 			return .Err(S3Error.New(.Protocol, "truncated chunk payload"))
 		}
@@ -188,7 +197,9 @@ struct SendAttempt {
 fun TrySendAllTcpSlice(conn: net.TcpStream, data: Slice[U8]) -> SendAttempt {
 	var c = conn
 	let total = data.Len()
-	if total == 0 { return SendAttempt{ sent: 0; err: "" } }
+	if total == 0 {
+		return SendAttempt{ sent: 0; err: "" }
+	}
 	var offset: I64 = 0
 	for offset < total {
 		match c.Write(data[offset..total]) {
@@ -244,7 +255,13 @@ fun SendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> Unit ! S3Error {
 ///
 /// Headers are emitted in deterministic lexicographic order with `Content-Length` added
 /// when a body (or `PUT`/`POST`) requires it.
-fun BuildPlainHttpHeadWire(upperMethod: String, reqTarget: String, headers: Map[String, String], bodyLen: I64, keepAlive: Bool) -> String {
+fun BuildPlainHttpHeadWire(
+	upperMethod: String,
+	reqTarget: String,
+	headers: Map[String, String],
+	bodyLen: I64,
+	keepAlive: Bool,
+) -> String {
 	let headWire = StringBuilder.New()
 	headWire.Append(upperMethod)
 	headWire.AppendByte(b' ')
@@ -283,14 +300,20 @@ const I64_MAX_VALUE: I64 = 9223372036854775807
 /// Parses a strict non-negative decimal Content-Length value (digits only, overflow-checked).
 fun ParseContentLengthDigits(raw: String) -> ?I64 {
 	let t = TrimSpaces(raw)
-	if t.Len() == 0 { return .None }
+	if t.Len() == 0 {
+		return .None
+	}
 	var acc: I64 = 0
 	var i: I64 = 0
 	for i < t.Len() {
 		let c = t.ByteAt(i)
-		if c < b'0' || c > b'9' { return .None }
+		if c < b'0' || c > b'9' {
+			return .None
+		}
 		let d = (c - b'0') as I64
-		if acc > (I64_MAX_VALUE - d) / 10 { return .None }
+		if acc > (I64_MAX_VALUE - d) / 10 {
+			return .None
+		}
 		acc = acc * 10 + d
 		i += 1
 	}
@@ -340,19 +363,24 @@ fun ValidateResponseContentLength(headStr: String) -> I64 ! S3Error {
 					}
 					if found {
 						if parsed != cl {
-							return .Err(S3Error.New(.Protocol, "conflicting duplicate Content-Length headers in response (" + cl.ToString() + " vs " + parsed.ToString() + ")"))
+							return .Err(S3Error.New(.Protocol, "conflicting duplicate Content-Length headers in response (" +
+								cl.ToString() + " vs " + parsed.ToString() + ")"))
 						}
 					} else {
 						found = true
 						cl = parsed
 					}
-					if comma < 0 { break }
+					if comma < 0 {
+						break
+					}
 					partStart = comma + 1
 				}
 			}
 		}
 	}
-	if found { return .Ok(cl) }
+	if found {
+		return .Ok(cl)
+	}
 	.Ok(-1)
 }
 
@@ -373,7 +401,7 @@ fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String
 		return .Err(S3Error.New(.Protocol, "invalid HTTP status line"))
 	}
 	let minor = statusLine.ByteAt(7)
-	if minor != b'1' && minor != b'0' || statusLine.ByteAt(8) != b' ' {
+	if (minor != b'1' && minor != b'0') || statusLine.ByteAt(8) != b' ' {
 		return .Err(S3Error.New(.Protocol, "invalid HTTP version in status line"))
 	}
 	let d0 = statusLine.ByteAt(9)
@@ -409,7 +437,9 @@ fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String
 		}
 		let line = headStr[pos..trimEnd]
 		pos = if lineEnd < n { lineEnd + 1 } else { n }
-		if line.Len() == 0 { continue }
+		if line.Len() == 0 {
+			continue
+		}
 		let colon = FindSubstringFrom(line, ":", 0)
 		if colon <= 0 {
 			return .Err(S3Error.New(.Protocol, "malformed HTTP response header"))

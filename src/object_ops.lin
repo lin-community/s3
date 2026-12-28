@@ -11,7 +11,16 @@ import std.time
 import tls
 
 def S3Client {
-	fun DoSignedRequestRaw(self, method: String, bucket: String, key: String, query: List[QueryParam], extraHeaders: Map[String, String], bodyBytes: List[U8], bodyStrOpt: ?String) -> RawHttpResponse ! S3Error {
+	fun DoSignedRequestRaw(
+		self,
+		method: String,
+		bucket: String,
+		key: String,
+		query: List[QueryParam],
+		extraHeaders: Map[String, String],
+		bodyBytes: List[U8],
+		bodyStrOpt: ?String,
+	) -> RawHttpResponse ! S3Error {
 		let upperMethod = try ValidateHttpMethod(method)
 		let target = try ResolveRequestTarget(self.config, bucket, key)
 		let amzDate = NowAmzDate()
@@ -42,22 +51,34 @@ def S3Client {
 
 		// Compute canonical query string once and reuse it for both signing and request target.
 		let canonQuery = CanonicalQueryString(query)
-		let signed = try SignRequestPrecomputed(SigV4Request{
-			method: upperMethod
-			path: target.rawPath
-			query: query
-			headers: reqHeaders
-			payloadHash: payloadHash
-			accessKey: self.config.accessKey
-			secretKey: self.config.secretKey
-			sessionToken: self.config.sessionToken
-			region: self.config.region
-			service: self.config.service
-			amzDate: amzDate
-		}, target.encodedPath, canonQuery)
+		let signed = try SignRequestPrecomputed(
+			SigV4Request{
+				method: upperMethod
+				path: target.rawPath
+				query: query
+				headers: reqHeaders
+				payloadHash: payloadHash
+				accessKey: self.config.accessKey
+				secretKey: self.config.secretKey
+				sessionToken: self.config.sessionToken
+				region: self.config.region
+				service: self.config.service
+				amzDate: amzDate
+			},
+			target.encodedPath,
+			canonQuery,
+		)
 
-		let reqTarget = if canonQuery != "" { target.encodedPath + "?" + canonQuery } else { target.encodedPath }
-		let fullUrl = if canonQuery != "" { target.baseUrl + "?" + canonQuery } else { target.baseUrl }
+		let reqTarget = if canonQuery != "" {
+			target.encodedPath + "?" + canonQuery
+		} else {
+			target.encodedPath
+		}
+		let fullUrl = if canonQuery != "" {
+			target.baseUrl + "?" + canonQuery
+		} else {
+			target.baseUrl
+		}
 		try ValidateRequestHeaders(signed.headers)
 
 		if target.scheme == "https" {
@@ -75,7 +96,11 @@ def S3Client {
 		if self.keepAlive {
 			if let .Some(pooled) = self.TakePooledConn(target.host, target.port) {
 				var reusedConn = pooled.conn
-				reusedConn.SetWriteTimeout(time.Duration.FromMillis(if self.timeoutMs > 0 { self.timeoutMs } else { DEFAULT_TIMEOUT_MS }))
+				reusedConn.SetWriteTimeout(time.Duration.FromMillis(if self.timeoutMs > 0 {
+					self.timeoutMs
+				} else {
+					DEFAULT_TIMEOUT_MS
+				}))
 				var attempt = TrySendAllTcp(reusedConn, headStr)
 				if attempt.err == "" && bodyLen > 0 {
 					let bodyAttempt = match bodyStrOpt {
@@ -103,7 +128,9 @@ def S3Client {
 							reusedConn.Close()
 							// Request bytes already reached the server; never transparently replay
 							// non-safe methods (PUT/POST/PATCH/DELETE) on a fresh connection.
-							if !SafeToRetryAfterReuse(upperMethod) { return .Err(e) }
+							if !SafeToRetryAfterReuse(upperMethod) {
+								return .Err(e)
+							}
 						}
 					}
 				} else {
@@ -115,7 +142,11 @@ def S3Client {
 			}
 		}
 
-		let effectiveTimeout = time.Duration.FromMillis(if self.timeoutMs > 0 { self.timeoutMs } else { DEFAULT_TIMEOUT_MS })
+		let effectiveTimeout = time.Duration.FromMillis(if self.timeoutMs > 0 {
+			self.timeoutMs
+		} else {
+			DEFAULT_TIMEOUT_MS
+		})
 		let ips = match net.Resolve(target.host) {
 			.Ok(addrs) => addrs
 			.Err(e) => return .Err(ClassifyTransportError(e.message, false))
@@ -124,7 +155,7 @@ def S3Client {
 			return .Err(S3Error.New(.Io, "failed to resolve host: " + target.host))
 		}
 		let remoteAddr = net.SocketAddr.New(ips[0], target.port as U16)
-		var conn = match net.TcpStream.ConnectWith(remoteAddr, net.ConnectOptions{ timeout: effectiveTimeout; noDelay: true }) {
+		var conn = match net.TcpStream.ConnectWith(remoteAddr, net.ConnectConfig{ timeout: effectiveTimeout; noDelay: true }) {
 			.Ok(c) => c
 			.Err(e) => return .Err(ClassifyTransportError(e.message, false))
 		}
@@ -167,7 +198,15 @@ def S3Client {
 	}
 
 	/// Signs and executes an S3 HTTP/HTTPS request, returning the raw `std.http.Response`.
-	pub fun DoSignedRequest(self, method: String, bucket: String, key: String, query: List[QueryParam], extraHeaders: Map[String, String], body: String) -> http.Response ! S3Error {
+	pub fun DoSignedRequest(
+		self,
+		method: String,
+		bucket: String,
+		key: String,
+		query: List[QueryParam],
+		extraHeaders: Map[String, String],
+		body: String,
+	) -> http.Response ! S3Error {
 		let emptyBytes: List[U8] = []
 		let raw = try self.DoSignedRequestRaw(method, bucket, key, query, extraHeaders, emptyBytes, .Some(body))
 		.Ok(http.Response{
@@ -220,10 +259,20 @@ def S3Client {
 	}
 
 	/// Uploads `body` to `bucket`/`key` (`PUT`) with optional `contentType` (defaults to `application/octet-stream`).
-	pub fun PutObject(self, bucket: String, key: String, body: String, contentType: String) -> PutObjectOutput ! S3Error {
+	pub fun PutObject(
+		self,
+		bucket: String,
+		key: String,
+		body: String,
+		contentType: String,
+	) -> PutObjectOutput ! S3Error {
 		let emptyQ: List[QueryParam] = []
 		let hdrs: Map[String, String] = [:]
-		let ct = if contentType == "" { "application/octet-stream" } else { contentType }
+		let ct = if contentType == "" {
+			"application/octet-stream"
+		} else {
+			contentType
+		}
 		hdrs.Set("Content-Type", ct)
 		let emptyB: List[U8] = []
 		let resp = try self.DoSignedRequestRaw("PUT", bucket, key, emptyQ, hdrs, emptyB, .Some(body))
@@ -234,10 +283,20 @@ def S3Client {
 	}
 
 	/// Uploads raw binary `body` bytes (`List[U8]`) to `bucket`/`key` (`PUT`) with optional `contentType`.
-	pub fun PutObjectBytes(self, bucket: String, key: String, body: List[U8], contentType: String) -> PutObjectOutput ! S3Error {
+	pub fun PutObjectBytes(
+		self,
+		bucket: String,
+		key: String,
+		body: List[U8],
+		contentType: String,
+	) -> PutObjectOutput ! S3Error {
 		let emptyQ: List[QueryParam] = []
 		let hdrs: Map[String, String] = [:]
-		let ct = if contentType == "" { "application/octet-stream" } else { contentType }
+		let ct = if contentType == "" {
+			"application/octet-stream"
+		} else {
+			contentType
+		}
 		hdrs.Set("Content-Type", ct)
 		let resp = try self.DoSignedRequestRaw("PUT", bucket, key, emptyQ, hdrs, body, .None)
 		if resp.status < 200 || resp.status >= 300 {
@@ -278,7 +337,14 @@ def S3Client {
 	}
 
 	/// Lists objects in `bucket` using S3 `ListObjectsV2` (`list-type=2`).
-	pub fun ListObjectsV2(self, bucket: String, prefix: String, delimiter: String, maxKeys: I64, continuationToken: String) -> ListObjectsResult ! S3Error {
+	pub fun ListObjectsV2(
+		self,
+		bucket: String,
+		prefix: String,
+		delimiter: String,
+		maxKeys: I64,
+		continuationToken: String,
+	) -> ListObjectsResult ! S3Error {
 		let query: List[QueryParam] = [QueryParam.New("list-type", "2")]
 		if prefix != "" {
 			query.Push(QueryParam.New("prefix", prefix))

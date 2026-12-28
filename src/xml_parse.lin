@@ -1,6 +1,3 @@
-import crypto
-import hmac
-import std.time
 import std.strings
 
 fun FindRootXmlElement(xml: String, rootTag: String) -> ?XmlElementSpan {
@@ -9,7 +6,9 @@ fun FindRootXmlElement(xml: String, rootTag: String) -> ?XmlElementSpan {
 	for pos < n {
 		match NextXmlElement(xml, pos, n) {
 			.Some(el) => {
-				if el.name == rootTag { return .Some(el) }
+				if el.name == rootTag {
+					return .Some(el)
+				}
 				pos = el.nextPos
 			}
 			.None => return .None

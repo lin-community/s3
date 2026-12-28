@@ -12,8 +12,17 @@ import tls
 
 /// Reads an HTTP/1.1 response from `conn` in O(n) time without re-scanning or re-parsing headers.
 /// Returns the parsed response and any unconsumed trailing bytes (for keep-alive reuse).
-fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: Bool, timeoutMs: I64) -> struct(RawHttpResponse, List[U8]) ! S3Error {
-	conn.SetReadTimeout(time.Duration.FromMillis(if timeoutMs > 0 { timeoutMs } else { DEFAULT_TIMEOUT_MS }))
+fun ReadHttpResponseRaw(
+	var conn: net.TcpStream,
+	initialBuf: List[U8],
+	isHead: Bool,
+	timeoutMs: I64,
+) -> struct(RawHttpResponse, List[U8]) ! S3Error {
+	conn.SetReadTimeout(time.Duration.FromMillis(if timeoutMs > 0 {
+		timeoutMs
+	} else {
+		DEFAULT_TIMEOUT_MS
+	}))
 	let buf: List[U8] = []
 	if initialBuf.Len() > 0 {
 		buf.AppendSlice(initialBuf.AsSlice())
@@ -67,7 +76,7 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 				if FindSubstringFrom(te, "chunked", 0) >= 0 {
 					isChunked = true
 				}
-				noBody = isHead || status == 204 || status == 304 || status >= 100 && status < 200
+				noBody = isHead || status == 204 || status == 304 || (status >= 100 && status < 200)
 			} else {
 				if buf.Len() > MAX_RESPONSE_HEADER_BYTES {
 					return .Err(S3Error.New(.LimitExceeded, "HTTP response headers exceed 64 KiB"))
@@ -127,17 +136,28 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 					} else if chunkState == 1 {
 						let avail = buf.Len() - chunkCursor
 						if chunkRemain > 0 {
-							if avail <= 0 { break }
-							let take = if avail < chunkRemain { avail } else { chunkRemain }
+							if avail <= 0 {
+								break
+							}
+							let take = if avail < chunkRemain {
+								avail
+							} else {
+								chunkRemain
+							}
 							chunkOut.AppendSlice(buf.AsSlice()[chunkCursor..chunkCursor + take])
 							chunkCursor += take
 							chunkRemain -= take
 						}
 						if chunkRemain == 0 {
 							if chunkSkipCrlf {
-								if buf.Len() - chunkCursor < 2 { break }
+								if buf.Len() - chunkCursor < 2 {
+									break
+								}
 								if buf[chunkCursor] != b'\r' || buf[chunkCursor + 1] != b'\n' {
-									return .Err(S3Error.New(.Protocol, "malformed chunked transfer-encoding (missing chunk trailer CRLF)"))
+									return .Err(S3Error.New(
+										.Protocol,
+										"malformed chunked transfer-encoding (missing chunk trailer CRLF)",
+									))
 								}
 								chunkCursor += 2
 								chunkSkipCrlf = false
@@ -201,7 +221,9 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 
 		match conn.Read(buf, HTTP_RECV_CHUNK_SIZE) {
 			.Ok(got) => {
-				if got == 0 { break }
+				if got == 0 {
+					break
+				}
 			}
 			.Err(e) => {
 				if !headerParsed {
@@ -232,10 +254,15 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 	if hasContentLen {
 		let received = buf.Len() - bodyStart
 		if received < contentLen {
-			return .Err(S3Error.New(.Protocol, "truncated HTTP response body (Content-Length " + contentLen.ToString() + ", received " + received.ToString() + ")"))
+			return .Err(S3Error.New(.Protocol, "truncated HTTP response body (Content-Length " + contentLen.ToString() +
+				", received " + received.ToString() + ")"))
 		}
 	}
-	let bodyEnd = if hasContentLen { bodyStart + contentLen } else { buf.Len() }
+	let bodyEnd = if hasContentLen {
+		bodyStart + contentLen
+	} else {
+		buf.Len()
+	}
 	let body = SliceBytesToList(buf, bodyStart, bodyEnd)
 	let emptyLeft: List[U8] = []
 	.Ok(.(RawHttpResponse{
@@ -249,10 +276,17 @@ fun ReadHttpResponseRaw(var conn: net.TcpStream, initialBuf: List[U8], isHead: B
 }
 
 fun IsHeaderTokenChar(b: U8) -> Bool {
-	if b >= b'a' && b <= b'z' { return true }
-	if b >= b'A' && b <= b'Z' { return true }
-	if b >= b'0' && b <= b'9' { return true }
-	if b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' || b == b'*' || b == b'+' || b == b'-' || b == b'.' {
+	if b >= b'a' && b <= b'z' {
+		return true
+	}
+	if b >= b'A' && b <= b'Z' {
+		return true
+	}
+	if b >= b'0' && b <= b'9' {
+		return true
+	}
+	if b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' ||
+			b == b'*' || b == b'+' || b == b'-' || b == b'.' {
 		return true
 	}
 	b == b'^' || b == b'_' || b == 96 as U8 || b == b'|' || b == b'~'
@@ -306,7 +340,10 @@ fun ValidateHttpMethod(method: String) -> String ! S3Error {
 	var i: I64 = 0
 	for i < method.Len() {
 		if !IsHeaderTokenChar(method.ByteAt(i)) {
-			return .Err(S3Error.New(.InvalidInput, "invalid HTTP method: whitespace, CRLF, control character, or illegal token character"))
+			return .Err(S3Error.New(
+				.InvalidInput,
+				"invalid HTTP method: whitespace, CRLF, control character, or illegal token character",
+			))
 		}
 		i += 1
 	}
@@ -318,9 +355,20 @@ fun ValidateHttpMethod(method: String) -> String ! S3Error {
 /// Certificate and hostname verification stay enabled by default; a custom PEM
 /// root CA bundle can be supplied via `S3Config.WithRootCaPem`. Timeouts apply
 /// to TLS socket reads/writes, and response headers/body are bounded by `tls`.
-fun SendHttpsTlsRaw(config: S3Config, method: String, fullUrl: String, headers: Map[String, String], body: List[U8], timeoutMs: I64) -> RawHttpResponse ! S3Error {
+fun SendHttpsTlsRaw(
+	config: S3Config,
+	method: String,
+	fullUrl: String,
+	headers: Map[String, String],
+	body: List[U8],
+	timeoutMs: I64,
+) -> RawHttpResponse ! S3Error {
 	var tlsConfig = tls.TlsClientConfig.Default()
-	let effectiveTimeout = if timeoutMs > 0 { timeoutMs } else { DEFAULT_TIMEOUT_MS }
+	let effectiveTimeout = if timeoutMs > 0 {
+		timeoutMs
+	} else {
+		DEFAULT_TIMEOUT_MS
+	}
 	tlsConfig.readTimeoutMs = effectiveTimeout
 	tlsConfig.writeTimeoutMs = effectiveTimeout
 	let alpn: List[String] = ["http/1.1"]
@@ -422,14 +470,14 @@ def S3Client {
 	pub fun Close(self) {
 		// Drain the pooled list under the lock, then close sockets outside it.
 		let toClose: List[PooledTcpConn] = []
-		self.pool.With((p) => {
+		self.pool.With { p =>
 			var idx: I64 = 0
 			for idx < (*p).Len() {
 				toClose.Push((*p)[idx])
 				idx += 1
 			}
 			(*p).Clear()
-		})
+		}
 		var i: I64 = 0
 		for i < toClose.Len() {
 			var c = toClose[i].conn
@@ -442,7 +490,7 @@ def S3Client {
 	/// callers perform socket I/O after this returns so a slow peer can never block the pool.
 	fun TakePooledConn(self, host: String, port: I64) -> ?PooledTcpConn {
 		let found = box Option[PooledTcpConn].None
-		self.pool.With((p) => {
+		self.pool.With { p =>
 			var i: I64 = (*p).Len() - 1
 			for i >= 0 {
 				let entry = (*p)[i]
@@ -457,7 +505,7 @@ def S3Client {
 				}
 				i -= 1
 			}
-		})
+		}
 		*found
 	}
 
@@ -466,13 +514,13 @@ def S3Client {
 	fun PutPooledConn(self, entry: PooledTcpConn) {
 		let keepAlive = self.keepAlive
 		let shouldClose = box false
-		self.pool.With((p) => {
+		self.pool.With { p =>
 			if !keepAlive || (*p).Len() >= MAX_IDLE_CONNS {
 				*shouldClose = true
 				return
 			}
 			(*p).Push(entry)
-		})
+		}
 		if *shouldClose {
 			var c = entry.conn
 			c.Close()
