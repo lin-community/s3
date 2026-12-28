@@ -122,9 +122,23 @@ pub fun HmacSha256Hex(key: List[U8], msg: String) -> String {
 }
 
 fun AsciiToLower(s: String) -> String {
-	let sb = StringBuilder.New()
+	let n = s.Len()
+	var needs = false
+	var scan: I64 = 0
+	for scan < n {
+		let b = s.ByteAt(scan)
+		if b >= b'A' && b <= b'Z' {
+			needs = true
+			break
+		}
+		scan += 1
+	}
+	if !needs {
+		return s
+	}
+	let sb = StringBuilder.WithCapacity(n)
 	var i: I64 = 0
-	for i < s.Len() {
+	for i < n {
 		let b = s.ByteAt(i)
 		if b >= b'A' && b <= b'Z' {
 			sb.AppendByte(b + 32 as U8)
@@ -137,9 +151,23 @@ fun AsciiToLower(s: String) -> String {
 }
 
 fun AsciiToUpper(s: String) -> String {
-	let sb = StringBuilder.New()
+	let n = s.Len()
+	var needs = false
+	var scan: I64 = 0
+	for scan < n {
+		let b = s.ByteAt(scan)
+		if b >= b'a' && b <= b'z' {
+			needs = true
+			break
+		}
+		scan += 1
+	}
+	if !needs {
+		return s
+	}
+	let sb = StringBuilder.WithCapacity(n)
 	var i: I64 = 0
-	for i < s.Len() {
+	for i < n {
 		let b = s.ByteAt(i)
 		if b >= b'a' && b <= b'z' {
 			sb.AppendByte(b - 32 as U8)
@@ -170,10 +198,34 @@ fun TrimSpaces(s: String) -> String {
 /// AWS SigV4 Trimall: trims leading/trailing spaces and collapses sequential internal whitespace to a single space.
 fun TrimAllHeaderValue(s: String) -> String {
 	let t = TrimSpaces(s)
-	let sb = StringBuilder.New()
+	let n = t.Len()
+	var needs = false
+	var prev = false
+	var scan: I64 = 0
+	for scan < n {
+		let b = t.ByteAt(scan)
+		if b == b'\t' {
+			needs = true
+			break
+		}
+		if b == b' ' {
+			if prev {
+				needs = true
+				break
+			}
+			prev = true
+		} else {
+			prev = false
+		}
+		scan += 1
+	}
+	if !needs {
+		return t
+	}
+	let sb = StringBuilder.WithCapacity(n)
 	var prevSpace = false
 	var i: I64 = 0
-	for i < t.Len() {
+	for i < n {
 		let b = t.ByteAt(i)
 		if b == b' ' || b == b'\t' {
 			if !prevSpace {

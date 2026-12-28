@@ -71,15 +71,31 @@ fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: Stri
 	let signedHeaders = hdrPair.1
 
 	let canonicalRequest = BuildCanonicalRequest(method, canonUri, canonQuery, canonHeaders, signedHeaders, payloadHash)
-	let credentialScope = dateStamp + "/" + req.region + "/" + service + "/aws4_request"
+	let scopeSb = StringBuilder.WithCapacity(dateStamp.Len() + req.region.Len() + service.Len() + 16)
+	scopeSb.Append(dateStamp)
+	scopeSb.AppendByte(b'/')
+	scopeSb.Append(req.region)
+	scopeSb.AppendByte(b'/')
+	scopeSb.Append(service)
+	scopeSb.Append("/aws4_request")
+	let credentialScope = scopeSb.Build()
 	let stringToSign = BuildStringToSign(req.amzDate, credentialScope, canonicalRequest)
 
 	let signingKey = DeriveSigningKeyArray(req.secretKey, dateStamp, req.region, service)
 	let sigMac = crypto.HmacSha256(signingKey.AsSlice(), stringToSign.Bytes())
 	crypto.Zeroize(signingKey.AsSlice())
 	let signature = encoding.HexEncode(sigMac.AsSlice())
-	let authHeader = SIGV4_ALGORITHM + " Credential=" + req.accessKey + "/" + credentialScope +
-		",SignedHeaders=" + signedHeaders + ",Signature=" + signature
+	let authSb = StringBuilder.WithCapacity(64 + req.accessKey.Len() + credentialScope.Len() + signedHeaders.Len() + signature.Len())
+	authSb.Append(SIGV4_ALGORITHM)
+	authSb.Append(" Credential=")
+	authSb.Append(req.accessKey)
+	authSb.AppendByte(b'/')
+	authSb.Append(credentialScope)
+	authSb.Append(",SignedHeaders=")
+	authSb.Append(signedHeaders)
+	authSb.Append(",Signature=")
+	authSb.Append(signature)
+	let authHeader = authSb.Build()
 
 	hdrs.Set("Authorization", authHeader)
 

@@ -1,0 +1,67 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchSignRequestV4(b: ^testing.Bench) {
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Host", "demo-bucket.s3.us-east-1.amazonaws.com")
+	let req = SigV4Request{
+		method: "GET"
+		path: "/demo-bucket/logs/2026/12/app.log"
+		query: [
+			QueryParam{ key: "list-type"; value: "2" },
+			QueryParam{ key: "prefix"; value: "logs/" },
+		]
+		headers: hdrs
+		payloadHash: EMPTY_SHA256_HEX
+		region: "us-east-1"
+		service: "s3"
+		accessKey: "AKIAIOSFODNN7EXAMPLE"
+		secretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+		sessionToken: ""
+		amzDate: "20261228T120000Z"
+	}
+	b.Iter { =>
+		match SignRequest(req) {
+			.Ok(res) => b.Keep(res.signature.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchParseListObjectsV2Xml(b: ^testing.Bench) {
+	let sb = StringBuilder.WithCapacity(4096)
+	sb.Append("<ListBucketResult><Name>demo</Name><KeyCount>20</KeyCount><IsTruncated>false</IsTruncated>")
+	var i: I64 = 0
+	for i < 20 {
+		sb.Append("<Contents><Key>logs/file-")
+		sb.AppendI64(i)
+		sb.Append(".log</Key><LastModified>2026-12-28T00:00:00Z</LastModified><ETag>&quot;abc&quot;</ETag><Size>1024</Size><StorageClass>STANDARD</StorageClass></Contents>")
+		i += 1
+	}
+	sb.Append("</ListBucketResult>")
+	let xml = sb.Build()
+	b.SetBytes(xml.Len())
+	b.Iter { =>
+		match ParseListObjectsV2Xml(xml) {
+			.Ok(res) => b.Keep(res.contents.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchValidateBucketName(b: ^testing.Bench) {
+	let names = ["demo-bucket-alpha", "prod-logs-2026", "media.assets.v2", "my-app-backups"]
+	let state: List[I64] = [0]
+	b.Iter { =>
+		let n = names[state[0] & 3]
+		state[0] = state[0] + 1
+		match ValidateBucketName(n) {
+			.Ok(_) => b.Keep(1)
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
