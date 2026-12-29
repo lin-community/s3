@@ -429,19 +429,22 @@ pub struct S3Client {
 	pub timeoutMs: I64
 	keepAlive: Bool = true
 	pool: Mutex[List[PooledTcpConn]] = Mutex[List[PooledTcpConn]].New(List[PooledTcpConn].New())
+	tlsPool: Mutex[List[PooledTlsConn]] = Mutex[List[PooledTlsConn]].New(List[PooledTlsConn].New())
 }
 
 def S3Client {
 	/// High-level S3-compatible object storage client supporting AWS S3, MinIO, Cloudflare R2, and Aliyun OSS.
 
-	/// Creates a new `S3Client` from `config` with a default 15-second socket timeout and HTTP keep-alive enabled.
+	/// Creates a new `S3Client` from `config` with a default 15-second socket timeout and HTTP/HTTPS keep-alive enabled.
 	pub fun New(config: S3Config) -> S3Client {
 		let emptyPool: List[PooledTcpConn] = []
+		let emptyTlsPool: List[PooledTlsConn] = []
 		S3Client{
 			config: config
 			timeoutMs: DEFAULT_TIMEOUT_MS
 			keepAlive: true
 			pool: Mutex[List[PooledTcpConn]].New(emptyPool)
+			tlsPool: Mutex[List[PooledTlsConn]].New(emptyTlsPool)
 		}
 	}
 
@@ -466,9 +469,9 @@ def S3Client {
 		copy
 	}
 
-	/// Closes and clears all idle keep-alive TCP connections held by this client.
+	/// Closes and clears all idle keep-alive TCP and TLS connections held by this client.
 	pub fun Close(self) {
-		// Drain the pooled list under the lock, then close sockets outside it.
+		// Drain the pooled lists under the locks, then close sockets outside them.
 		let toClose: List[PooledTcpConn] = []
 		self.pool.With { p =>
 			var idx: I64 = 0
@@ -483,6 +486,71 @@ def S3Client {
 			var c = toClose[i].conn
 			c.Close()
 			i += 1
+		}
+		let tlsToClose: List[PooledTlsConn] = []
+		self.tlsPool.With { p =>
+			var idx: I64 = 0
+			for idx < (*p).Len() {
+				tlsToClose.Push((*p)[idx])
+				idx += 1
+			}
+			(*p).Clear()
+		}
+		var ti: I64 = 0
+		for ti < tlsToClose.Len() {
+			var c = tlsToClose[ti].conn
+			c.Close()
+			ti += 1
+		}
+	}
+
+	/// Returns the total number of idle keep-alive connections (HTTP + HTTPS) currently pooled.
+	pub fun IdleConnCount(self) -> I64 {
+		let n1 = box 0
+		self.pool.With { p =>
+			*n1 = (*p).Len()
+		}
+		let n2 = box 0
+		self.tlsPool.With { p =>
+			*n2 = (*p).Len()
+		}
+		*n1 + *n2
+	}
+
+	fun TakePooledTlsConn(self, host: String, port: I64) -> ?PooledTlsConn {
+		let found = box Option[PooledTlsConn].None
+		self.tlsPool.With { p =>
+			var i: I64 = (*p).Len() - 1
+			for i >= 0 {
+				let entry = (*p)[i]
+				if entry.host == host && entry.port == port {
+					let lastIdx = (*p).Len() - 1
+					if i != lastIdx {
+						(*p).Set(i, (*p)[lastIdx])
+					}
+					_ = (*p).Pop()
+					*found = .Some(entry)
+					return
+				}
+				i -= 1
+			}
+		}
+		*found
+	}
+
+	fun PutPooledTlsConn(self, entry: PooledTlsConn) {
+		let keepAlive = self.keepAlive
+		let shouldClose = box false
+		self.tlsPool.With { p =>
+			if !keepAlive || (*p).Len() >= MAX_IDLE_CONNS {
+				*shouldClose = true
+				return
+			}
+			(*p).Push(entry)
+		}
+		if *shouldClose {
+			var c = entry.conn
+			c.Close()
 		}
 	}
 

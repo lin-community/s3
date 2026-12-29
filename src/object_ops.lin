@@ -74,19 +74,10 @@ def S3Client {
 		} else {
 			target.encodedPath
 		}
-		let fullUrl = if canonQuery != "" {
-			target.baseUrl + "?" + canonQuery
-		} else {
-			target.baseUrl
-		}
 		try ValidateRequestHeaders(signed.headers)
 
 		if target.scheme == "https" {
-			let tlsBody = match bodyStrOpt {
-				.Some(s) => StringToBytes(s)
-				.None => bodyBytes
-			}
-			return SendHttpsTlsRaw(self.config, upperMethod, fullUrl, signed.headers, tlsBody, self.timeoutMs)
+			return self.DoHttpsKeepAliveRaw(upperMethod, target, reqTarget, signed.headers, bodyBytes, bodyStrOpt, bodyLen)
 		}
 
 		let headStr = BuildPlainHttpHeadWire(upperMethod, reqTarget, signed.headers, bodyLen, self.keepAlive)

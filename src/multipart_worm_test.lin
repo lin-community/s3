@@ -1,0 +1,214 @@
+//! Unit & loopback tests for S3 Streaming Multipart Upload, Object Lock WORM headers, and Keep-Alive pooling.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.net
+import std.testing
+
+@Test
+fun TestS3ObjectLockWormHeadersAndMultipartXmlCodecs(t: ^testing.Test) {
+	// 1. Object Lock WORM validation & headers
+	let hdrs: Map[String, String] = [:]
+	match ApplyObjectLockHeaders(hdrs, ObjectLockConfig{
+		mode: .Compliance
+		retainUntilDate: "2027-06-30T00:00:00Z"
+		legalHold: .Some(true)
+	}) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(hdrs.GetOr("x-amz-object-lock-mode", ""), "COMPLIANCE", "COMPLIANCE mode header")
+	t.Equal(hdrs.GetOr("x-amz-object-lock-retain-until-date", ""), "2027-06-30T00:00:00Z", "retain-until header")
+	t.Equal(hdrs.GetOr("x-amz-object-lock-legal-hold", ""), "ON", "legal-hold header")
+
+	// Malformed date MUST fail closed!
+	match ValidateObjectLockConfig(ObjectLockConfig{ mode: .Governance; retainUntilDate: "2027/06/30\r\nEvil: 1" }) {
+		.Ok(_) => t.Fail("malformed retainUntilDate must fail")
+		.Err(e) => t.Equal(e.kind == .InvalidInput, true, "bad date rejected")
+	}
+
+	// 2. InitiateMultipartUpload XML parsing
+	let initXml = #"<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>worm-bkt</Bucket><Key>a/b.bin</Key><UploadId>up_12345</UploadId></InitiateMultipartUploadResult>"#
+	let initOut = match ParseInitiateMultipartUploadXml(initXml) {
+		.Ok(o) => o
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(initOut.uploadId, "up_12345", "uploadId parsed")
+	t.Equal(initOut.bucket, "worm-bkt", "bucket parsed")
+
+	// 3. CompleteMultipartUpload XML building (out-of-order sorting, XML escaping, duplicate/range rejection)
+	let builtXml = match BuildCompleteMultipartUploadXml([
+		CompletedPart{ partNumber: 2; etag: #""etag-2""# },
+		CompletedPart{ partNumber: 1; etag: #""etag-1""# },
+	]) {
+		.Ok(x) => x
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(
+		builtXml,
+		"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;etag-1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;etag-2&quot;</ETag></Part></CompleteMultipartUpload>",
+		"parts sorted ascending and ETag XML-escaped",
+	)
+	// Duplicate part number MUST fail!
+	match BuildCompleteMultipartUploadXml([CompletedPart{ partNumber: 1; etag: "e1" }, CompletedPart{ partNumber: 1; etag: "e2" }]) {
+		.Ok(_) => t.Fail("duplicate partNumber must fail")
+		.Err(e) => t.Equal(e.kind == .InvalidInput, true, "duplicate part rejected")
+	}
+	// Out-of-range part number (0 / 10001) MUST fail!
+	match BuildCompleteMultipartUploadXml([CompletedPart{ partNumber: 10001; etag: "e1" }]) {
+		.Ok(_) => t.Fail("partNumber > 10000 must fail")
+		.Err(e) => t.Equal(e.kind == .InvalidInput, true, "partNumber 10001 rejected")
+	}
+
+	// 4. CompleteMultipartUploadResult XML parsing
+	let compXml = "<CompleteMultipartUploadResult><Location>http://s3/b/k</Location><Bucket>b</Bucket><Key>k</Key><ETag>&quot;final-2&quot;</ETag></CompleteMultipartUploadResult>"
+	let compOut = match ParseCompleteMultipartUploadXml(compXml) {
+		.Ok(o) => o
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(compOut.etag, #""final-2""#, "completed ETag parsed")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestS3StreamingMultipartUploadWormAndKeepAliveReuse(t: ^testing.Test) {
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
+	var listener = match net.TcpListener.Listen(addr) {
+		.Ok(l) => l
+		.Err(e) => panic e.ToString()
+	}
+	let port = match listener.LocalAddr() {
+		.Ok(a) => a.port as I64
+		.Err(e) => panic e.ToString()
+	}
+
+	let acceptedCount = box 0
+	let sawLockMode = box false
+	let sawPart1 = box false
+	let sawPart2 = box false
+	let doneCh = Channel[Bool].New(1)
+
+	let srv = spawn {
+		// Accept ONE keep-alive TCP connection and serve 4 sequential S3 requests on it!
+		match listener.Accept() {
+			.Ok(tcp) => {
+				var conn = tcp
+				*acceptedCount = *acceptedCount + 1
+				var reqIdx: I64 = 0
+				for reqIdx < 4 {
+					let raw = ReadOneHttpRequestTest(var conn)
+					if raw == "" {
+						break
+					}
+					let respBody = if reqIdx == 0 {
+						if FindSubstringFrom(AsciiToLower(raw), "x-amz-object-lock-mode: compliance", 0) >= 0 {
+							*sawLockMode = true
+						}
+						"<InitiateMultipartUploadResult><Bucket>bkt</Bucket><Key>big.bin</Key><UploadId>u_99</UploadId></InitiateMultipartUploadResult>"
+					} else if reqIdx == 1 {
+						if FindSubstringFrom(raw, "partNumber=1", 0) >= 0 {
+							*sawPart1 = true
+						}
+						""
+					} else if reqIdx == 2 {
+						if FindSubstringFrom(raw, "partNumber=2", 0) >= 0 {
+							*sawPart2 = true
+						}
+						""
+					} else {
+						"<CompleteMultipartUploadResult><Location>http://127.0.0.1/bkt/big.bin</Location><Bucket>bkt</Bucket><Key>big.bin</Key><ETag>&quot;mp-etag-2&quot;</ETag></CompleteMultipartUploadResult>"
+					}
+					let etagHdr = if reqIdx == 1 {
+						"ETag: \"p1\"\r\n"
+					} else if reqIdx == 2 {
+						"ETag: \"p2\"\r\n"
+					} else {
+						""
+					}
+					let wire = "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n" + etagHdr +
+						"Content-Length: " + respBody.Len().ToString() + "\r\n\r\n" + respBody
+					_ = TrySendAllTcp(conn, wire)
+					reqIdx += 1
+				}
+				conn.Close()
+			}
+			.Err(_) => {}
+		}
+		_ = doneCh <- true
+	}
+
+	let cfg = S3Config.Minio("http://127.0.0.1:" + port.ToString(), "AKIA", "SECRET")
+	let client = S3Client.New(cfg).WithKeepAlive(true)
+	defer {
+		client.Close()
+	}
+	var up = match MultipartUploader.Start(
+		client,
+		"bkt",
+		"big.bin",
+		"application/octet-stream",
+		8,
+		.Some(ObjectLockConfig{ mode: .Compliance; retainUntilDate: "2027-06-30T00:00:00Z" }),
+	) {
+		.Ok(u) => u
+		.Err(e) => panic ("Start failed: " + e.ToString())
+	}
+	t.Equal(up.UploadId(), "u_99", "multipart started")
+	match up.WriteChunk("0123456789ab".Bytes()) {
+		.Ok(_) => {}
+		.Err(e) => panic ("WriteChunk failed: " + e.ToString())
+	}
+	let done = match up.Finish() {
+		.Ok(o) => o
+		.Err(e) => panic ("Finish failed: " + e.ToString())
+	}
+	t.Equal(done.etag, #""mp-etag-2""#, "multipart completed ETag")
+	t.Equal(client.IdleConnCount(), 1, "keep-alive connection pooled after completion")
+	client.Close()
+	_ = <-doneCh
+	_ = srv.Join()
+	listener.Close()
+
+	t.Equal(*acceptedCount, 1, "all 4 multipart HTTP requests reused 1 keep-alive connection")
+	t.Equal(*sawLockMode, true, "WORM COMPLIANCE header sent on CreateMultipartUpload")
+	t.Equal(*sawPart1, true, "part 1 uploaded")
+	t.Equal(*sawPart2, true, "part 2 uploaded")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun ReadOneHttpRequestTest(var conn: net.TcpStream) -> String {
+	let buf: List[U8] = []
+	var headerEnd: I64 = -1
+	var contentLen: I64 = 0
+	for {
+		let got = match conn.Read(buf, 4096) {
+			.Ok(n) => n
+			.Err(_) => return ""
+		}
+		if got == 0 {
+			break
+		}
+		if headerEnd < 0 {
+			let sep = FindCrlfCrlfBytes(buf, 0)
+			if sep >= 0 {
+				headerEnd = sep + 4
+				let headLower = AsciiToLower(SliceBytesToString(buf, 0, sep))
+				let clPos = FindSubstringFrom(headLower, "content-length:", 0)
+				if clPos >= 0 {
+					let lineEnd = FindSubstringFrom(headLower, "\r\n", clPos)
+					let endIdx = if lineEnd >= 0 {
+						lineEnd
+					} else {
+						headLower.Len()
+					}
+					let numStr = TrimSpaces(headLower[clPos + 15..endIdx])
+					contentLen = ParseI64Strict(numStr) ?? 0
+				}
+			}
+		}
+		if headerEnd >= 0 && buf.Len() >= headerEnd + contentLen {
+			return SliceBytesToString(buf, 0, headerEnd + contentLen)
+		}
+	}
+	""
+}

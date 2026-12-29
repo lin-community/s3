@@ -76,6 +76,13 @@ struct PooledTcpConn {
 	leftover: List[U8]
 }
 
+struct PooledTlsConn {
+	host: String
+	port: I64
+	conn: tls.TlsStream
+	leftover: List[U8]
+}
+
 fun LowercaseHeaders(headers: Map[String, String]) -> Map[String, String] {
 	let out: Map[String, String] = [:]
 	let keys = headers.Keys()

@@ -1,0 +1,245 @@
+//! Target-independent S3 Multipart Upload XML codecs and Object Lock WORM header builders.
+
+/// S3 Object Lock retention mode (`GOVERNANCE` or `COMPLIANCE`).
+pub enum ObjectLockMode {
+	Governance
+	Compliance
+}
+
+def ObjectLockMode: Eq, ToString {
+	pub fun Eq(self, other: ObjectLockMode) -> Bool {
+		match self {
+			.Governance => match other {
+				.Governance => true
+				_ => false
+			}
+			.Compliance => match other {
+				.Compliance => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Governance => "GOVERNANCE"
+			.Compliance => "COMPLIANCE"
+		}
+	}
+}
+
+/// S3 Object Lock WORM configuration applied to `PutObject` or `CreateMultipartUpload`.
+pub struct ObjectLockConfig {
+	pub mode: ObjectLockMode = .Compliance
+	/// ISO 8601 / RFC 3339 UTC timestamp (e.g. `"2027-06-30T00:00:00Z"`).
+	pub retainUntilDate: String
+	/// Optional Object Lock legal hold (`Some(true)` -> `"ON"`, `Some(false)` -> `"OFF"`).
+	pub legalHold: ?Bool = .None
+}
+
+/// Validates an ISO 8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` or fractional seconds with `Z`).
+fun IsValidIso8601Utc(ts: String) -> Bool {
+	let n = ts.Len()
+	if n < 20 || n > 32 {
+		return false
+	}
+	if ts.ByteAt(4) != b'-' || ts.ByteAt(7) != b'-' || ts.ByteAt(10) != b'T' ||
+			ts.ByteAt(13) != b':' || ts.ByteAt(16) != b':' || ts.ByteAt(n - 1) != b'Z' {
+		return false
+	}
+	let digitPos: List[I64] = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+	var i: I64 = 0
+	for i < digitPos.Len() {
+		let b = ts.ByteAt(digitPos[i])
+		if b < b'0' || b > b'9' {
+			return false
+		}
+		i += 1
+	}
+	if n > 20 {
+		if ts.ByteAt(19) != b'.' || n < 22 {
+			return false
+		}
+		var j: I64 = 20
+		for j < n - 1 {
+			let b = ts.ByteAt(j)
+			if b < b'0' || b > b'9' {
+				return false
+			}
+			j += 1
+		}
+	}
+	true
+}
+
+/// Validates `ObjectLockConfig` fail-closed before signing/sending WORM headers.
+pub fun ValidateObjectLockConfig(cfg: ObjectLockConfig) -> Unit ! S3Error {
+	let ts = TrimSpaces(cfg.retainUntilDate)
+	if !IsValidIso8601Utc(ts) {
+		return .Err(S3Error.New(
+			.InvalidInput,
+			"s3: x-amz-object-lock-retain-until-date must be ISO 8601 UTC (YYYY-MM-DDTHH:MM:SSZ)",
+		))
+	}
+	.Ok(.())
+}
+
+/// Applies validated S3 Object Lock WORM headers (`x-amz-object-lock-mode`,
+/// `x-amz-object-lock-retain-until-date`, optional `x-amz-object-lock-legal-hold`) to `headers`.
+pub fun ApplyObjectLockHeaders(headers: Map[String, String], cfg: ObjectLockConfig) -> Unit ! S3Error {
+	try ValidateObjectLockConfig(cfg)
+	headers.Set("x-amz-object-lock-mode", cfg.mode.ToString())
+	headers.Set("x-amz-object-lock-retain-until-date", TrimSpaces(cfg.retainUntilDate))
+	if let .Some(hold) = cfg.legalHold {
+		headers.Set("x-amz-object-lock-legal-hold", if hold { "ON" } else { "OFF" })
+	}
+	.Ok(.())
+}
+
+/// Result returned by `S3Client.CreateMultipartUpload`.
+pub struct CreateMultipartUploadOutput {
+	pub bucket: String
+	pub key: String
+	pub uploadId: String
+}
+
+/// One uploaded part descriptor passed to `CompleteMultipartUpload`.
+pub struct CompletedPart {
+	pub partNumber: I64
+	pub etag: String
+}
+
+/// Result returned by `S3Client.CompleteMultipartUpload`.
+pub struct CompleteMultipartUploadOutput {
+	pub location: String
+	pub bucket: String
+	pub key: String
+	pub etag: String
+}
+
+fun EscapeXmlText(s: String) -> String {
+	let sb = StringBuilder.WithCapacity(s.Len() + 8)
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'&' {
+			sb.Append("&amp;")
+		} else if b == b'<' {
+			sb.Append("&lt;")
+		} else if b == b'>' {
+			sb.Append("&gt;")
+		} else if b == b'"' {
+			sb.Append("&quot;")
+		} else if b == b'\'' {
+			sb.Append("&apos;")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun ExtractFirstXmlTag(xml: String, tag: String) -> ?String {
+	let open = "<" + tag + ">"
+	let close = "</" + tag + ">"
+	let start = FindSubstringFrom(xml, open, 0)
+	if start < 0 {
+		return .None
+	}
+	let valStart = start + open.Len()
+	let end = FindSubstringFrom(xml, close, valStart)
+	if end < 0 {
+		return .None
+	}
+	.Some(XmlUnescape(xml[valStart..end]))
+}
+
+/// Parses an S3 `InitiateMultipartUploadResult` XML payload.
+pub fun ParseInitiateMultipartUploadXml(xml: String) -> CreateMultipartUploadOutput ! S3Error {
+	let uploadId = match ExtractFirstXmlTag(xml, "UploadId") {
+		.Some(id) => TrimSpaces(id)
+		.None => return .Err(S3Error.New(.Parse, "s3: InitiateMultipartUploadResult missing <UploadId>"))
+	}
+	if uploadId == "" {
+		return .Err(S3Error.New(.Parse, "s3: empty <UploadId> in InitiateMultipartUploadResult"))
+	}
+	let bucket = ExtractFirstXmlTag(xml, "Bucket") ?? ""
+	let key = ExtractFirstXmlTag(xml, "Key") ?? ""
+	.Ok(CreateMultipartUploadOutput{ bucket: bucket; key: key; uploadId: uploadId })
+}
+
+/// Builds a canonical `<CompleteMultipartUpload>` XML body sorted ascending by `partNumber`
+/// (validating `1 <= partNumber <= 10000`, non-empty `etag`, and unique part numbers).
+pub fun BuildCompleteMultipartUploadXml(parts: List[CompletedPart]) -> String ! S3Error {
+	if parts.Len() == 0 {
+		return .Err(S3Error.New(.InvalidInput, "s3: CompleteMultipartUpload requires at least one part"))
+	}
+	if parts.Len() > 10000 {
+		return .Err(S3Error.New(.LimitExceeded, "s3: CompleteMultipartUpload exceeds 10000 parts"))
+	}
+	let sorted = List[CompletedPart].WithCapacity(parts.Len())
+	var i: I64 = 0
+	for i < parts.Len() {
+		let p = parts[i]
+		if p.partNumber < 1 || p.partNumber > 10000 {
+			return .Err(S3Error.New(.InvalidInput, "s3: multipart partNumber must be in 1..10000"))
+		}
+		if TrimSpaces(p.etag) == "" {
+			return .Err(S3Error.New(.InvalidInput, "s3: multipart part ETag must not be empty"))
+		}
+		sorted.Push(p)
+		i += 1
+	}
+	// Insertion sort ascending by partNumber (detect duplicates cleanly).
+	var s: I64 = 1
+	for s < sorted.Len() {
+		let cur = sorted[s]
+		var j = s - 1
+		for j >= 0 && sorted[j].partNumber > cur.partNumber {
+			sorted.Set(j + 1, sorted[j])
+			j -= 1
+		}
+		sorted.Set(j + 1, cur)
+		s += 1
+	}
+	var d: I64 = 1
+	for d < sorted.Len() {
+		if sorted[d].partNumber == sorted[d - 1].partNumber {
+			return .Err(S3Error.New(.InvalidInput, "s3: duplicate multipart partNumber: " + sorted[d].partNumber.ToString()))
+		}
+		d += 1
+	}
+
+	let sb = StringBuilder.WithCapacity(64 + sorted.Len() * 64)
+	sb.Append("<CompleteMultipartUpload>")
+	var k: I64 = 0
+	for k < sorted.Len() {
+		let p = sorted[k]
+		sb.Append("<Part><PartNumber>")
+		sb.AppendI64(p.partNumber)
+		sb.Append("</PartNumber><ETag>")
+		sb.Append(EscapeXmlText(TrimSpaces(p.etag)))
+		sb.Append("</ETag></Part>")
+		k += 1
+	}
+	sb.Append("</CompleteMultipartUpload>")
+	.Ok(sb.Build())
+}
+
+/// Parses an S3 `CompleteMultipartUploadResult` XML payload.
+pub fun ParseCompleteMultipartUploadXml(xml: String) -> CompleteMultipartUploadOutput ! S3Error {
+	let etag = match ExtractFirstXmlTag(xml, "ETag") {
+		.Some(e) => TrimSpaces(e)
+		.None => return .Err(S3Error.New(.Parse, "s3: CompleteMultipartUploadResult missing <ETag>"))
+	}
+	let location = ExtractFirstXmlTag(xml, "Location") ?? ""
+	let bucket = ExtractFirstXmlTag(xml, "Bucket") ?? ""
+	let key = ExtractFirstXmlTag(xml, "Key") ?? ""
+	.Ok(CompleteMultipartUploadOutput{
+		location: location
+		bucket: bucket
+		key: key
+		etag: etag
+	})
+}
