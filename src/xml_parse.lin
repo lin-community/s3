@@ -27,7 +27,7 @@ fun ParseContentsElement(xml: String, start: I64, end: I64) -> ObjectInfo {
 	for pos < end {
 		match NextXmlElement(xml, pos, end) {
 			.Some(el) => {
-				let val = XmlUnescape(xml[el.innerStart..el.innerEnd])
+				let val = ExtractXmlElementText(xml, el.innerStart, el.innerEnd)
 				if el.name == "Key" {
 					key = val
 				} else if el.name == "LastModified" {
@@ -55,6 +55,7 @@ fun ParseContentsElement(xml: String, start: I64, end: I64) -> ObjectInfo {
 
 /// Parses an S3 `ListObjectsV2` XML response body (`<ListBucketResult>`) in a single O(n) pass.
 pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! S3Error {
+	try ValidateXmlDocument(xml)
 	let root = match FindRootXmlElement(xml, "ListBucketResult") {
 		.Some(r) => r
 		.None => return .Err(S3Error.New(.Parse, "missing <ListBucketResult> element in XML response"))
@@ -84,7 +85,7 @@ pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! S3Error {
 						match NextXmlElement(xml, cpPos, el.innerEnd) {
 							.Some(child) => {
 								if child.name == "Prefix" {
-									let p = XmlUnescape(xml[child.innerStart..child.innerEnd])
+									let p = ExtractXmlElementText(xml, child.innerStart, child.innerEnd)
 									if p != "" {
 										commonPrefixes.Push(p)
 									}
@@ -95,7 +96,7 @@ pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! S3Error {
 						}
 					}
 				} else {
-					let val = XmlUnescape(xml[el.innerStart..el.innerEnd])
+					let val = ExtractXmlElementText(xml, el.innerStart, el.innerEnd)
 					if el.name == "Name" {
 						name = val
 					} else if el.name == "Prefix" {
@@ -136,6 +137,7 @@ pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! S3Error {
 
 /// Parses an S3 XML `<Error>` response body in a single O(n) pass.
 pub fun ParseErrorXml(xml: String, statusCode: I64) -> S3Error ! S3Error {
+	try ValidateXmlDocument(xml)
 	let root = match FindRootXmlElement(xml, "Error") {
 		.Some(r) => r
 		.None => return .Err(S3Error.New(.Parse, "missing <Error> element in XML response"))
@@ -150,7 +152,7 @@ pub fun ParseErrorXml(xml: String, statusCode: I64) -> S3Error ! S3Error {
 	for pos < end {
 		match NextXmlElement(xml, pos, end) {
 			.Some(el) => {
-				let val = XmlUnescape(xml[el.innerStart..el.innerEnd])
+				let val = ExtractXmlElementText(xml, el.innerStart, el.innerEnd)
 				if el.name == "Code" {
 					code = val
 				} else if el.name == "Message" {

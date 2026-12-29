@@ -69,7 +69,36 @@ fun IsValidIso8601Utc(ts: String) -> Bool {
 			j += 1
 		}
 	}
+	let year = ParseFourDigits(ts, 0)
+	let month = ParseTwoDigits(ts, 5)
+	let day = ParseTwoDigits(ts, 8)
+	let hour = ParseTwoDigits(ts, 11)
+	let minute = ParseTwoDigits(ts, 14)
+	let second = ParseTwoDigits(ts, 17)
+	let maxDay = DaysInMonth(year, month)
+	if month < 1 || month > 12 || day < 1 || day > maxDay || hour > 23 || minute > 59 || second > 59 {
+		return false
+	}
 	true
+}
+
+fun ValidateUploadId(uploadId: String) -> String ! S3Error {
+	let trimmed = TrimSpaces(uploadId)
+	if trimmed == "" {
+		return .Err(S3Error.New(.InvalidInput, "s3: multipart uploadId must not be empty"))
+	}
+	if trimmed.Len() > MAX_UPLOAD_ID_BYTES {
+		return .Err(S3Error.New(.InvalidInput, "s3: multipart uploadId exceeds 1024 bytes"))
+	}
+	var i: I64 = 0
+	for i < uploadId.Len() {
+		let b = uploadId.ByteAt(i)
+		if b < 0x20 as U8 || b == 0x7F as U8 {
+			return .Err(S3Error.New(.InvalidInput, "s3: multipart uploadId contains illegal control character or CRLF/NUL"))
+		}
+		i += 1
+	}
+	.Ok(trimmed)
 }
 
 /// Validates `ObjectLockConfig` fail-closed before signing/sending WORM headers.
@@ -140,32 +169,42 @@ fun EscapeXmlText(s: String) -> String {
 	sb.Build()
 }
 
-fun ExtractFirstXmlTag(xml: String, tag: String) -> ?String {
-	let open = "<" + tag + ">"
-	let close = "</" + tag + ">"
-	let start = FindSubstringFrom(xml, open, 0)
-	if start < 0 {
-		return .None
-	}
-	let valStart = start + open.Len()
-	let end = FindSubstringFrom(xml, close, valStart)
-	if end < 0 {
-		return .None
-	}
-	.Some(XmlUnescape(xml[valStart..end]))
-}
-
 /// Parses an S3 `InitiateMultipartUploadResult` XML payload.
 pub fun ParseInitiateMultipartUploadXml(xml: String) -> CreateMultipartUploadOutput ! S3Error {
-	let uploadId = match ExtractFirstXmlTag(xml, "UploadId") {
-		.Some(id) => TrimSpaces(id)
-		.None => return .Err(S3Error.New(.Parse, "s3: InitiateMultipartUploadResult missing <UploadId>"))
+	try ValidateXmlDocument(xml)
+	let root = match FindRootXmlElement(xml, "InitiateMultipartUploadResult") {
+		.Some(r) => r
+		.None => return .Err(S3Error.New(.Parse, "s3: missing <InitiateMultipartUploadResult> element in XML response"))
+	}
+	var bucket = ""
+	var key = ""
+	var uploadId = ""
+	var hasUploadId = false
+	var pos = root.innerStart
+	let end = root.innerEnd
+	for pos < end {
+		match NextXmlElement(xml, pos, end) {
+			.Some(el) => {
+				let val = ExtractXmlElementText(xml, el.innerStart, el.innerEnd)
+				if el.name == "UploadId" {
+					uploadId = TrimSpaces(val)
+					hasUploadId = true
+				} else if el.name == "Bucket" {
+					bucket = val
+				} else if el.name == "Key" {
+					key = val
+				}
+				pos = el.nextPos
+			}
+			.None => break
+		}
+	}
+	if !hasUploadId {
+		return .Err(S3Error.New(.Parse, "s3: InitiateMultipartUploadResult missing <UploadId>"))
 	}
 	if uploadId == "" {
 		return .Err(S3Error.New(.Parse, "s3: empty <UploadId> in InitiateMultipartUploadResult"))
 	}
-	let bucket = ExtractFirstXmlTag(xml, "Bucket") ?? ""
-	let key = ExtractFirstXmlTag(xml, "Key") ?? ""
 	.Ok(CreateMultipartUploadOutput{ bucket: bucket; key: key; uploadId: uploadId })
 }
 
@@ -187,6 +226,14 @@ pub fun BuildCompleteMultipartUploadXml(parts: List[CompletedPart]) -> String ! 
 		}
 		if TrimSpaces(p.etag) == "" {
 			return .Err(S3Error.New(.InvalidInput, "s3: multipart part ETag must not be empty"))
+		}
+		var ei: I64 = 0
+		for ei < p.etag.Len() {
+			let eb = p.etag.ByteAt(ei)
+			if eb < 0x20 as U8 || eb == 0x7F as U8 {
+				return .Err(S3Error.New(.InvalidInput, "s3: multipart part ETag contains illegal control character or CRLF/NUL"))
+			}
+			ei += 1
 		}
 		sorted.Push(p)
 		i += 1
@@ -229,13 +276,40 @@ pub fun BuildCompleteMultipartUploadXml(parts: List[CompletedPart]) -> String ! 
 
 /// Parses an S3 `CompleteMultipartUploadResult` XML payload.
 pub fun ParseCompleteMultipartUploadXml(xml: String) -> CompleteMultipartUploadOutput ! S3Error {
-	let etag = match ExtractFirstXmlTag(xml, "ETag") {
-		.Some(e) => TrimSpaces(e)
-		.None => return .Err(S3Error.New(.Parse, "s3: CompleteMultipartUploadResult missing <ETag>"))
+	try ValidateXmlDocument(xml)
+	let root = match FindRootXmlElement(xml, "CompleteMultipartUploadResult") {
+		.Some(r) => r
+		.None => return .Err(S3Error.New(.Parse, "s3: missing <CompleteMultipartUploadResult> element in XML response"))
 	}
-	let location = ExtractFirstXmlTag(xml, "Location") ?? ""
-	let bucket = ExtractFirstXmlTag(xml, "Bucket") ?? ""
-	let key = ExtractFirstXmlTag(xml, "Key") ?? ""
+	var location = ""
+	var bucket = ""
+	var key = ""
+	var etag = ""
+	var hasEtag = false
+	var pos = root.innerStart
+	let end = root.innerEnd
+	for pos < end {
+		match NextXmlElement(xml, pos, end) {
+			.Some(el) => {
+				let val = ExtractXmlElementText(xml, el.innerStart, el.innerEnd)
+				if el.name == "ETag" {
+					etag = TrimSpaces(val)
+					hasEtag = true
+				} else if el.name == "Location" {
+					location = val
+				} else if el.name == "Bucket" {
+					bucket = val
+				} else if el.name == "Key" {
+					key = val
+				}
+				pos = el.nextPos
+			}
+			.None => break
+		}
+	}
+	if !hasEtag || etag == "" {
+		return .Err(S3Error.New(.Parse, "s3: CompleteMultipartUploadResult missing <ETag>"))
+	}
 	.Ok(CompleteMultipartUploadOutput{
 		location: location
 		bucket: bucket

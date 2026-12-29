@@ -35,6 +35,7 @@ fun ReadTlsHttpResponseRaw(
 	var hasContentLen = false
 	var contentLen: I64 = 0
 	var isChunked = false
+	var isHttp11 = true
 	var noBody = false
 
 	let chunkOut: List[U8] = []
@@ -57,6 +58,7 @@ fun ReadTlsHttpResponseRaw(
 				statusText = headInfo.1
 				headers = headInfo.2
 				lowerHeaders = headInfo.3
+				isHttp11 = headInfo.5
 				headerParsed = true
 				bodyStart = sep + 4
 				chunkCursor = bodyStart
@@ -71,6 +73,9 @@ fun ReadTlsHttpResponseRaw(
 				if FindSubstringFrom(te, "chunked", 0) >= 0 {
 					isChunked = true
 				}
+				if hasContentLen && isChunked {
+					return .Err(S3Error.New(.Protocol, "conflicting Transfer-Encoding and Content-Length headers in HTTPS response"))
+				}
 				noBody = isHead || status == 204 || status == 304 || (status >= 100 && status < 200)
 			} else {
 				if buf.Len() > MAX_RESPONSE_HEADER_BYTES {
@@ -82,8 +87,8 @@ fun ReadTlsHttpResponseRaw(
 
 		if headerParsed {
 			if noBody {
-				let connHdr = AsciiToLower(lowerHeaders.GetOr("connection", ""))
-				let canReuse = connHdr != "close"
+				let connHdr = lowerHeaders.GetOr("connection", "")
+				let canReuse = CanReuseHttpConn(isHttp11, connHdr)
 				let leftover = SliceBytesToList(buf, bodyStart, buf.Len())
 				let emptyBody: List[U8] = []
 				return .Ok(.(RawHttpResponse{
@@ -175,8 +180,8 @@ fun ReadTlsHttpResponseRaw(
 					}
 				}
 				if chunkState == 3 {
-					let connHdr = AsciiToLower(lowerHeaders.GetOr("connection", ""))
-					let canReuse = connHdr != "close"
+					let connHdr = lowerHeaders.GetOr("connection", "")
+					let canReuse = CanReuseHttpConn(isHttp11, connHdr)
 					let leftover = SliceBytesToList(buf, chunkCursor, buf.Len())
 					return .Ok(.(RawHttpResponse{
 						status: status
@@ -192,8 +197,8 @@ fun ReadTlsHttpResponseRaw(
 				if bodyAvail >= contentLen {
 					let body = SliceBytesToList(buf, bodyStart, bodyStart + contentLen)
 					let leftover = SliceBytesToList(buf, bodyStart + contentLen, buf.Len())
-					let connHdr = AsciiToLower(lowerHeaders.GetOr("connection", ""))
-					let canReuse = connHdr != "close"
+					let connHdr = lowerHeaders.GetOr("connection", "")
+					let canReuse = CanReuseHttpConn(isHttp11, connHdr)
 					return .Ok(.(RawHttpResponse{
 						status: status
 						statusText: statusText
@@ -479,15 +484,13 @@ def S3Client {
 		partNumber: I64,
 		data: List[U8],
 	) -> CompletedPart ! S3Error {
-		if TrimSpaces(uploadId) == "" {
-			return .Err(S3Error.New(.InvalidInput, "s3: UploadPart uploadId must not be empty"))
-		}
+		let validUploadId = try ValidateUploadId(uploadId)
 		if partNumber < 1 || partNumber > 10000 {
 			return .Err(S3Error.New(.InvalidInput, "s3: UploadPart partNumber must be in 1..10000"))
 		}
 		let query: List[QueryParam] = [
 			QueryParam.New("partNumber", partNumber.ToString()),
-			QueryParam.New("uploadId", TrimSpaces(uploadId)),
+			QueryParam.New("uploadId", validUploadId),
 		]
 		let emptyH: Map[String, String] = [:]
 		let resp = try self.DoSignedRequestRaw("PUT", bucket, key, query, emptyH, data, .None)
@@ -509,11 +512,9 @@ def S3Client {
 		uploadId: String,
 		parts: List[CompletedPart],
 	) -> CompleteMultipartUploadOutput ! S3Error {
-		if TrimSpaces(uploadId) == "" {
-			return .Err(S3Error.New(.InvalidInput, "s3: CompleteMultipartUpload uploadId must not be empty"))
-		}
+		let validUploadId = try ValidateUploadId(uploadId)
 		let xmlBody = try BuildCompleteMultipartUploadXml(parts)
-		let query: List[QueryParam] = [QueryParam.New("uploadId", TrimSpaces(uploadId))]
+		let query: List[QueryParam] = [QueryParam.New("uploadId", validUploadId)]
 		let hdrs: Map[String, String] = [:]
 		hdrs.Set("Content-Type", "application/xml")
 		let emptyB: List[U8] = []
@@ -526,10 +527,8 @@ def S3Client {
 
 	/// Aborts an in-progress S3 Multipart Upload (`DELETE /<key>?uploadId=<id>`).
 	pub fun AbortMultipartUpload(self, bucket: String, key: String, uploadId: String) -> Unit ! S3Error {
-		if TrimSpaces(uploadId) == "" {
-			return .Err(S3Error.New(.InvalidInput, "s3: AbortMultipartUpload uploadId must not be empty"))
-		}
-		let query: List[QueryParam] = [QueryParam.New("uploadId", TrimSpaces(uploadId))]
+		let validUploadId = try ValidateUploadId(uploadId)
+		let query: List[QueryParam] = [QueryParam.New("uploadId", validUploadId)]
 		let emptyH: Map[String, String] = [:]
 		let emptyB: List[U8] = []
 		let resp = try self.DoSignedRequestRaw("DELETE", bucket, key, query, emptyH, emptyB, .Some(""))
@@ -564,6 +563,9 @@ def MultipartUploader {
 		partSize: I64,
 		lockCfg: ?ObjectLockConfig,
 	) -> MultipartUploader ! S3Error {
+		if partSize < 0 {
+			return .Err(S3Error.New(.InvalidInput, "s3: MultipartUploader partSize must not be negative"))
+		}
 		let effPart = if partSize > 0 {
 			partSize
 		} else {

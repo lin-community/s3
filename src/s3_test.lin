@@ -2495,6 +2495,7 @@ fun TestIpv6LoopbackClientRequestAndHostHeader(t: ^testing.Test) {
 	t.Equal(srvRes, 1 as I64)
 }
 
+@When(BuildTarget.HAS_NET)
 @Bench
 fun BenchS3LargeObjectChunkedDecode1MB(b: ^testing.Bench) {
 	// 16 x 64 KiB chunks = 1 MiB chunked HTTP body.

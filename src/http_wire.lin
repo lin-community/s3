@@ -38,6 +38,7 @@ fun ReadHttpResponseRaw(
 	var hasContentLen = false
 	var contentLen: I64 = 0
 	var isChunked = false
+	var isHttp11 = true
 	var noBody = false
 
 	// Incremental chunked-transfer decoder state (O(n), immune to binary body containing `\r\n0\r\n\r\n`)
@@ -62,6 +63,7 @@ fun ReadHttpResponseRaw(
 				statusText = headInfo.1
 				headers = headInfo.2
 				lowerHeaders = headInfo.3
+				isHttp11 = headInfo.5
 				headerParsed = true
 				bodyStart = sep + 4
 				chunkCursor = bodyStart
@@ -76,6 +78,9 @@ fun ReadHttpResponseRaw(
 				if FindSubstringFrom(te, "chunked", 0) >= 0 {
 					isChunked = true
 				}
+				if hasContentLen && isChunked {
+					return .Err(S3Error.New(.Protocol, "conflicting Transfer-Encoding and Content-Length headers in response"))
+				}
 				noBody = isHead || status == 204 || status == 304 || (status >= 100 && status < 200)
 			} else {
 				if buf.Len() > MAX_RESPONSE_HEADER_BYTES {
@@ -88,8 +93,8 @@ fun ReadHttpResponseRaw(
 
 		if headerParsed {
 			if noBody {
-				let connHdr = AsciiToLower(lowerHeaders.GetOr("connection", ""))
-				let canReuse = connHdr != "close"
+				let connHdr = lowerHeaders.GetOr("connection", "")
+				let canReuse = CanReuseHttpConn(isHttp11, connHdr)
 				let leftover = SliceBytesToList(buf, bodyStart, buf.Len())
 				let emptyBody: List[U8] = []
 				return .Ok(.(RawHttpResponse{
@@ -186,8 +191,8 @@ fun ReadHttpResponseRaw(
 					}
 				}
 				if chunkState == 3 {
-					let connHdr = AsciiToLower(lowerHeaders.GetOr("connection", ""))
-					let canReuse = connHdr != "close"
+					let connHdr = lowerHeaders.GetOr("connection", "")
+					let canReuse = CanReuseHttpConn(isHttp11, connHdr)
 					let leftover = SliceBytesToList(buf, chunkCursor, buf.Len())
 					return .Ok(.(RawHttpResponse{
 						status: status
@@ -203,8 +208,8 @@ fun ReadHttpResponseRaw(
 				if bodyAvail >= contentLen {
 					let body = SliceBytesToList(buf, bodyStart, bodyStart + contentLen)
 					let leftover = SliceBytesToList(buf, bodyStart + contentLen, buf.Len())
-					let connHdr = AsciiToLower(lowerHeaders.GetOr("connection", ""))
-					let canReuse = connHdr != "close"
+					let connHdr = lowerHeaders.GetOr("connection", "")
+					let canReuse = CanReuseHttpConn(isHttp11, connHdr)
 					return .Ok(.(RawHttpResponse{
 						status: status
 						statusText: statusText
@@ -229,7 +234,10 @@ fun ReadHttpResponseRaw(
 				if !headerParsed {
 					return .Err(ClassifyTransportError("http recv failed: " + e.message, false))
 				}
-				break
+				if hasContentLen || isChunked {
+					break
+				}
+				return .Err(ClassifyTransportError("http body recv failed: " + e.message, false))
 			}
 		}
 	}
@@ -273,124 +281,6 @@ fun ReadHttpResponseRaw(
 		body: body
 		keepAliveOk: false
 	}, emptyLeft))
-}
-
-fun IsHeaderTokenChar(b: U8) -> Bool {
-	if b >= b'a' && b <= b'z' {
-		return true
-	}
-	if b >= b'A' && b <= b'Z' {
-		return true
-	}
-	if b >= b'0' && b <= b'9' {
-		return true
-	}
-	if b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' ||
-			b == b'*' || b == b'+' || b == b'-' || b == b'.' {
-		return true
-	}
-	b == b'^' || b == b'_' || b == 96 as U8 || b == b'|' || b == b'~'
-}
-
-fun ValidateRequestHeaderName(name: String) -> Unit ! S3Error {
-	if name.Len() == 0 {
-		return .Err(S3Error.New(.InvalidInput, "invalid request header name: empty"))
-	}
-	var i: I64 = 0
-	for i < name.Len() {
-		if !IsHeaderTokenChar(name.ByteAt(i)) {
-			return .Err(S3Error.New(.InvalidInput, "invalid request header name: CRLF/NUL or illegal token character"))
-		}
-		i += 1
-	}
-	.Ok(.())
-}
-
-fun ValidateRequestHeaderValue(name: String, value: String) -> Unit ! S3Error {
-	var i: I64 = 0
-	for i < value.Len() {
-		let b = value.ByteAt(i)
-		if b == b'\r' || b == b'\n' || b == 0 as U8 {
-			return .Err(S3Error.New(.InvalidInput, "invalid request header value for \"" + name + "\": CRLF/NUL injection rejected"))
-		}
-		i += 1
-	}
-	.Ok(.())
-}
-
-/// Validates every request header name and value before signing or transmission.
-fun ValidateRequestHeaders(headers: Map[String, String]) -> Unit ! S3Error {
-	let keys = headers.Keys()
-	var i: I64 = 0
-	for i < keys.Len() {
-		let k = keys[i]
-		try ValidateRequestHeaderName(k)
-		try ValidateRequestHeaderValue(k, headers.GetOr(k, ""))
-		i += 1
-	}
-	.Ok(.())
-}
-
-/// Validates an HTTP method as a non-empty RFC 9110 token, rejecting whitespace,
-/// CR/LF, control characters, and delimiter characters before signing or sending.
-fun ValidateHttpMethod(method: String) -> String ! S3Error {
-	if method.Len() == 0 {
-		return .Err(S3Error.New(.InvalidInput, "invalid HTTP method: empty"))
-	}
-	var i: I64 = 0
-	for i < method.Len() {
-		if !IsHeaderTokenChar(method.ByteAt(i)) {
-			return .Err(S3Error.New(
-				.InvalidInput,
-				"invalid HTTP method: whitespace, CRLF, control character, or illegal token character",
-			))
-		}
-		i += 1
-	}
-	.Ok(AsciiToUpper(method))
-}
-
-/// Sends an HTTPS request through the pure-Lin `tls` HTTP/1.1 client.
-///
-/// Certificate and hostname verification stay enabled by default; a custom PEM
-/// root CA bundle can be supplied via `S3Config.WithRootCaPem`. Timeouts apply
-/// to TLS socket reads/writes, and response headers/body are bounded by `tls`.
-fun SendHttpsTlsRaw(
-	config: S3Config,
-	method: String,
-	fullUrl: String,
-	headers: Map[String, String],
-	body: List[U8],
-	timeoutMs: I64,
-) -> RawHttpResponse ! S3Error {
-	var tlsConfig = tls.TlsClientConfig.Default()
-	let effectiveTimeout = if timeoutMs > 0 {
-		timeoutMs
-	} else {
-		DEFAULT_TIMEOUT_MS
-	}
-	tlsConfig.readTimeoutMs = effectiveTimeout
-	tlsConfig.writeTimeoutMs = effectiveTimeout
-	let alpn: List[String] = ["http/1.1"]
-	tlsConfig.alpnProtocols = alpn
-	if config.rootCaPem != "" {
-		match tlsConfig.AddRootCaPemTyped(config.rootCaPem) {
-			.Ok(_) => {}
-			.Err(e) => return .Err(S3Error.New(.InvalidInput, "invalid TLS root CA PEM: " + e.ToString()))
-		}
-	}
-	let resp = match tls.HttpsRequest(method, fullUrl, headers, body, tlsConfig) {
-		.Ok(r) => r
-		.Err(e) => return .Err(ClassifyTransportError("HTTPS request failed: " + e, true))
-	}
-	.Ok(RawHttpResponse{
-		status: resp.statusCode
-		statusText: resp.statusText
-		headers: resp.headers
-		lowerHeaders: resp.headers
-		body: resp.body
-		keepAliveOk: false
-	})
 }
 
 fun FormatS3HttpError(resp: http.Response) -> S3Error {

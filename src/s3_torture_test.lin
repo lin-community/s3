@@ -1,0 +1,995 @@
+//! Protocol compliance and security torture test suite for `s3`:
+//! - Official AWS S3 SigV4 golden vectors (canonical request, string-to-sign, signing key, Authorization, presigned URL)
+//! - SigV4 URI/query/header canonicalization, Trimall, amzDate calendar bounds, and presign guards
+//! - XML XXE / DOCTYPE / ENTITY / billion-laughs, malformed XML, and nesting depth fail-closed guards
+//! - Path traversal, CRLF/NUL header/endpoint/key/metadata/uploadId/ETag injection & XML escaping guards
+//! - HTTP/1.1 response smuggling (`Transfer-Encoding` + `Content-Length`) and HTTP/1.0 keep-alive pooling guards
+//! - Multi-goroutine concurrent `--race` stress across signing, presigning, XML parsing, and validation
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.net
+import std.testing
+import std.time
+
+@Test
+fun TestTortureSigV4OfficialVectorsAndEdgeCases(t: ^testing.Test) {
+	let emptyQ: List[QueryParam] = []
+
+	// Official AWS S3 Vector 1: GET /test.txt with Range header — verify full canonical request,
+	// string-to-sign, signing key, signature, and Authorization header verbatim.
+	let h1: Map[String, String] = [:]
+	h1.Set("Host", "examplebucket.s3.amazonaws.com")
+	h1.Set("Range", "bytes=0-9")
+	let r1 = match SignRequest(SigV4Request{
+		method: "GET"
+		path: "/test.txt"
+		query: emptyQ
+		headers: h1
+		payloadHash: EMPTY_SHA256_HEX
+		accessKey: AWS_TEST_ACCESS_KEY
+		secretKey: AWS_TEST_SECRET_KEY
+		sessionToken: ""
+		region: "us-east-1"
+		service: "s3"
+		amzDate: AWS_TEST_DATE
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let expectedCr1 = """
+		GET
+		/test.txt
+
+		host:examplebucket.s3.amazonaws.com
+		range:bytes=0-9
+		x-amz-content-sha256:
+		""" + EMPTY_SHA256_HEX + """
+
+		x-amz-date:20130524T000000Z
+
+		host;range;x-amz-content-sha256;x-amz-date
+
+		""" + EMPTY_SHA256_HEX
+	t.Equal(r1.canonicalRequest, expectedCr1, "Vector 1 canonical request exact match")
+	t.Equal(Sha256Hex(r1.canonicalRequest), "7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972")
+	let expectedSts1 = """
+		AWS4-HMAC-SHA256
+		20130524T000000Z
+		20130524/us-east-1/s3/aws4_request
+		7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972
+		"""
+	t.Equal(r1.stringToSign, expectedSts1, "Vector 1 string-to-sign exact match")
+	t.Equal(
+		BytesToHex(DeriveSigningKey(AWS_TEST_SECRET_KEY, "20130524", "us-east-1", "s3")),
+		"dbb893acc010964918f1fd433add87c70e8b0db6be30c1fbeafefa5ec6ba8378",
+	)
+	t.Equal(r1.signature, "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+
+	// Official AWS S3 Vector 2: PUT /test$file.text — verify single-encoding (%24, NOT %2524!)
+	let payload2Hash = Sha256Hex("Welcome to Amazon S3.")
+	let h2: Map[String, String] = [:]
+	h2.Set("Host", "examplebucket.s3.amazonaws.com")
+	h2.Set("Date", "Fri, 24 May 2013 00:00:00 GMT")
+	h2.Set("x-amz-storage-class", "REDUCED_REDUNDANCY")
+	let r2 = match SignRequest(SigV4Request{
+		method: "PUT"
+		path: "/test$file.text"
+		query: emptyQ
+		headers: h2
+		payloadHash: payload2Hash
+		accessKey: AWS_TEST_ACCESS_KEY
+		secretKey: AWS_TEST_SECRET_KEY
+		sessionToken: ""
+		region: "us-east-1"
+		service: "s3"
+		amzDate: AWS_TEST_DATE
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(r2.canonicalRequest.StartsWith("PUT\n/test%24file.text\n\n"), "S3 MUST single-encode path segments")
+	t.Equal(Sha256Hex(r2.canonicalRequest), "9e0e90d9c76de8fa5b200d8c849cd5b8dc7a3be3951ddb7f6a76b4158342019d")
+	t.Equal(r2.signature, "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd")
+
+	// Official AWS S3 Vector 3: GET /?lifecycle — verify empty-value query parameter `lifecycle=`
+	let h3: Map[String, String] = [:]
+	h3.Set("Host", "examplebucket.s3.amazonaws.com")
+	let r3 = match SignRequest(SigV4Request{
+		method: "GET"
+		path: "/"
+		query: [QueryParam.New("lifecycle", "")]
+		headers: h3
+		payloadHash: EMPTY_SHA256_HEX
+		accessKey: AWS_TEST_ACCESS_KEY
+		secretKey: AWS_TEST_SECRET_KEY
+		sessionToken: ""
+		region: "us-east-1"
+		service: "s3"
+		amzDate: AWS_TEST_DATE
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(r3.canonicalRequest.StartsWith("GET\n/\nlifecycle=\n"), "empty query param must retain '='")
+	t.Equal(Sha256Hex(r3.canonicalRequest), "9766c798316ff2757b517bc739a67f6213b4ab36dd5da2f94eaebf79c77395ca")
+	t.Equal(r3.signature, "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543")
+
+	// Official AWS S3 Vector 4: GET /?max-keys=2&prefix=J
+	let r4 = match SignRequest(SigV4Request{
+		method: "GET"
+		path: "/"
+		query: [QueryParam.New("prefix", "J"), QueryParam.New("max-keys", "2")]
+		headers: h3
+		payloadHash: EMPTY_SHA256_HEX
+		accessKey: AWS_TEST_ACCESS_KEY
+		secretKey: AWS_TEST_SECRET_KEY
+		sessionToken: ""
+		region: "us-east-1"
+		service: "s3"
+		amzDate: AWS_TEST_DATE
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(Sha256Hex(r4.canonicalRequest), "df57d21db20da04d7fa30298dd4488ba3a2b47ca3a489c74750e0f1e7df1b9b7")
+	t.Equal(r4.signature, "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")
+
+	// Official AWS S3 Vector 5: Presigned GET URL
+	let awsCfg = S3Config.Aws("us-east-1", AWS_TEST_ACCESS_KEY, AWS_TEST_SECRET_KEY)
+	let pUrl = match PresignGetAt(awsCfg, "examplebucket", "test.txt", 86400, AWS_TEST_DATE) {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(
+		pUrl.EndsWith("&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"),
+		"presigned URL signature mismatch: " + pUrl,
+	)
+
+	// Re-signing a request that already carries a stale Authorization header MUST ignore the stale header.
+	let hReSign: Map[String, String] = [:]
+	hReSign.Set("Host", "examplebucket.s3.amazonaws.com")
+	hReSign.Set("Range", "bytes=0-9")
+	hReSign.Set("Authorization", "AWS4-HMAC-SHA256 Credential=STALE/00000000/us-east-1/s3/aws4_request")
+	let r1Re = match SignRequest(SigV4Request{
+		method: "GET"
+		path: "/test.txt"
+		query: emptyQ
+		headers: hReSign
+		payloadHash: EMPTY_SHA256_HEX
+		accessKey: AWS_TEST_ACCESS_KEY
+		secretKey: AWS_TEST_SECRET_KEY
+		sessionToken: ""
+		region: "us-east-1"
+		service: "s3"
+		amzDate: AWS_TEST_DATE
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(r1Re.signature, r1.signature, "re-signing must exclude stale Authorization from SignedHeaders")
+	t.Equal(r1Re.signedHeaders, r1.signedHeaders)
+
+	// CanonicalQueryString MUST sort by ENCODED key then ENCODED value:
+	// "a b" -> "a%20b" ('%' = 0x25) sorts before "a-b" ('-' = 0x2D).
+	let trickyQ: List[QueryParam] = [
+		QueryParam.New("a-b", "1"), QueryParam.New("a b", "2"), QueryParam.New("dup", "a-b"),
+		QueryParam.New("dup", "a b"),
+	]
+	t.Equal(CanonicalQueryString(trickyQ), "a%20b=2&a-b=1&dup=a%20b&dup=a-b")
+
+	// CanonicalUri: UTF-8 percent-encoding (uppercase hex), empty path -> "/", literal %20 -> %2520
+	t.Equal(CanonicalUri(""), "/")
+	t.Equal(CanonicalUri("dir/测试.txt"), "/dir/%E6%B5%8B%E8%AF%95.txt")
+	t.Equal(CanonicalUri("/a%20b/c~d_e-f.g"), "/a%2520b/c~d_e-f.g")
+
+	// Presign boundary values: 1s and 604800s MUST succeed; <=0 and >604800 MUST fail.
+	if let .Err(e) = PresignGetAt(awsCfg, "examplebucket", "test.txt", 1, AWS_TEST_DATE) {
+		t.Fail("expires=1 should succeed: " + e.ToString())
+	}
+	if let .Err(e) = PresignGetAt(awsCfg, "examplebucket", "test.txt", 604800, AWS_TEST_DATE) {
+		t.Fail("expires=604800 should succeed: " + e.ToString())
+	}
+	let badExpires: List[I64] = [-86400, -1, 0, 604801, 9999999]
+	var ei: I64 = 0
+	for ei < badExpires.Len() {
+		match PresignGetAt(awsCfg, "examplebucket", "test.txt", badExpires[ei], AWS_TEST_DATE) {
+			.Ok(_) => t.Fail("expected bad presign expiry rejection: " + badExpires[ei].ToString())
+			.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for bad expiry")
+		}
+		ei += 1
+	}
+
+	// Reserved SigV4 query parameter smuggling in extraQuery MUST be rejected.
+	let reservedKeys: List[String] = [
+		"X-Amz-Signature", "x-amz-expires", "X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Date",
+		"X-Amz-SignedHeaders", "X-Amz-Security-Token", "",
+	]
+	var ri: I64 = 0
+	for ri < reservedKeys.Len() {
+		match PresignUrlAt(
+			awsCfg,
+			"GET",
+			"examplebucket",
+			"test.txt",
+			[QueryParam.New(reservedKeys[ri], "evil")],
+			60,
+			AWS_TEST_DATE,
+		) {
+			.Ok(_) => t.Fail("expected reserved/empty extraQuery key rejection: " + reservedKeys[ri])
+			.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for reserved query param")
+		}
+		ri += 1
+	}
+
+	// Strict amzDate calendar/clock validation (rejects CRLF, non-digits, non-leap Feb 29, out-of-range fields).
+	let badDates: List[String] = [
+		"2026\r\n01T000000Z", "AAAAAAAATBBBBBBZ", "20250229T000000Z", "20260001T000000Z",
+		"20261301T000000Z", "20260132T000000Z", "20260431T000000Z", "20260101T240000Z",
+		"20260101T006000Z", "20260101T000060Z",
+	]
+	var di: I64 = 0
+	for di < badDates.Len() {
+		match PresignGetAt(awsCfg, "examplebucket", "test.txt", 60, badDates[di]) {
+			.Ok(_) => t.Fail("expected invalid amzDate rejection: " + badDates[di])
+			.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for invalid amzDate")
+		}
+		di += 1
+	}
+	if let .Err(e) = PresignGetAt(awsCfg, "examplebucket", "test.txt", 60, "20240229T235959Z") {
+		t.Fail("valid leap-day amzDate should succeed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestTortureXmlXxeBillionLaughsAndMalformedGuards(t: ^testing.Test) {
+	// 1. XXE external entity & DOCTYPE payloads MUST fail closed across ALL 4 XML parsers.
+	let xxePayloads: List[String] = [
+		#"<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><Error><Code>&xxe;</Code><Message>m</Message></Error>"#,
+		#"<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><ListBucketResult><Name>&xxe;</Name></ListBucketResult>"#,
+		#"<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><InitiateMultipartUploadResult><UploadId>&xxe;</UploadId></InitiateMultipartUploadResult>"#,
+		#"<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><CompleteMultipartUploadResult><ETag>&xxe;</ETag></CompleteMultipartUploadResult>"#,
+		#"<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol"><!ENTITY lol1 "&lol;&lol;&lol;&lol;&lol;"><!ENTITY lol2 "&lol1;&lol1;&lol1;&lol1;&lol1;">]><ListBucketResult><Name>&lol2;</Name></ListBucketResult>"#,
+		#"<!doctype root SYSTEM "http://evil.invalid/dtd"><Error><Code>X</Code></Error>"#,
+		#"<!ENTITY % pe SYSTEM "http://evil.invalid/p.dtd"><Error><Code>X</Code></Error>"#,
+		"<Error><Code>&lol9;</Code><Message>bomb</Message></Error>",
+		"<ListBucketResult><Name>&xxe;</Name></ListBucketResult>",
+		"<InitiateMultipartUploadResult><UploadId>&xxe;</UploadId></InitiateMultipartUploadResult>",
+		"<CompleteMultipartUploadResult><ETag>&xxe;</ETag></CompleteMultipartUploadResult>",
+		#"<ListBucketResult xmlns="&xxe;"><Name>b</Name></ListBucketResult>"#,
+	]
+	// Billion Laughs (XML bomb)
+	// Case-variant DOCTYPE & parameter entity
+	// Standalone custom entity reference without DOCTYPE
+	// Attribute-level custom entity injection
+	var xi: I64 = 0
+	for xi < xxePayloads.Len() {
+		let payload = xxePayloads[xi]
+		match ParseErrorXml(payload, 400) {
+			.Ok(_) => t.Fail("ParseErrorXml accepted XXE/DTD payload at index " + xi.ToString())
+			.Err(e) => t.Assert(e.kind == .Parse, "expected Parse error from ParseErrorXml")
+		}
+		match ParseListObjectsV2Xml(payload) {
+			.Ok(_) => t.Fail("ParseListObjectsV2Xml accepted XXE/DTD payload at index " + xi.ToString())
+			.Err(e) => t.Assert(e.kind == .Parse, "expected Parse error from ParseListObjectsV2Xml")
+		}
+		match ParseInitiateMultipartUploadXml(payload) {
+			.Ok(_) => t.Fail("ParseInitiateMultipartUploadXml accepted XXE/DTD payload at index " + xi.ToString())
+			.Err(e) => t.Assert(e.kind == .Parse, "expected Parse error from ParseInitiateMultipartUploadXml")
+		}
+		match ParseCompleteMultipartUploadXml(payload) {
+			.Ok(_) => t.Fail("ParseCompleteMultipartUploadXml accepted XXE/DTD payload at index " + xi.ToString())
+			.Err(e) => t.Assert(e.kind == .Parse, "expected Parse error from ParseCompleteMultipartUploadXml")
+		}
+		xi += 1
+	}
+
+	// 2. Malformed / unclosed / mismatched / NUL / invalid char ref XML MUST fail closed.
+	let malformedPayloads: List[String] = [
+		"",
+		"   ",
+		"<Error><Code>NoSuchKey</Code><Message>truncated",
+		"<Error><Code>NoSuchKey</Wrong></Error>",
+		"<ListBucketResult><Name>b</Name><Contents><Key>a</Contents></ListBucketResult>",
+		"<!-- unclosed comment <Error><Code>A</Code></Error>",
+		#"<?xml version="1.0" <Error><Code>A</Code></Error>"#,
+		"<Error><Code><![CDATA[unclosed</Code></Error>",
+		"<Error><Code>A</Code></Error><Error><Code>B</Code></Error>",
+		"leading-garbage<Error><Code>A</Code></Error>",
+		"<Error><Code>A\0B</Code></Error>",
+		"<Error><Code>&#0;</Code></Error>",
+		"<Error><Code>&#x0;</Code></Error>",
+		"<Error><Code>&#xD800;</Code></Error>",
+		"<Error><Code>&#x110000;</Code></Error>",
+		"<Error><Code>&#-1;</Code></Error>",
+		"<Error><Code>&#99999999999999999999999;</Code></Error>",
+		"<Error><Code>A & B</Code></Error>",
+		#"<Error attr="unclosed><Code>A</Code></Error>"#,
+	]
+	var mi: I64 = 0
+	for mi < malformedPayloads.Len() {
+		let bad = malformedPayloads[mi]
+		if let .Ok(_) = ParseErrorXml(bad, 500) {
+			t.Fail("ParseErrorXml accepted malformed XML at index " + mi.ToString())
+		}
+		if let .Ok(_) = ParseListObjectsV2Xml(bad) {
+			t.Fail("ParseListObjectsV2Xml accepted malformed XML at index " + mi.ToString())
+		}
+		if let .Ok(_) = ParseInitiateMultipartUploadXml(bad) {
+			t.Fail("ParseInitiateMultipartUploadXml accepted malformed XML at index " + mi.ToString())
+		}
+		if let .Ok(_) = ParseCompleteMultipartUploadXml(bad) {
+			t.Fail("ParseCompleteMultipartUploadXml accepted malformed XML at index " + mi.ToString())
+		}
+		mi += 1
+	}
+
+	// 3. Wrong root tag rejected by multipart parsers (no naive substring spoofing!)
+	if let .Ok(_) = ParseInitiateMultipartUploadXml("<Error><UploadId>spoofed</UploadId></Error>") {
+		t.Fail("ParseInitiateMultipartUploadXml must require <InitiateMultipartUploadResult> root")
+	}
+	if let .Ok(_) = ParseCompleteMultipartUploadXml("<Error><ETag>spoofed</ETag></Error>") {
+		t.Fail("ParseCompleteMultipartUploadXml must require <CompleteMultipartUploadResult> root")
+	}
+	if let .Ok(_) = ParseInitiateMultipartUploadXml("<InitiateMultipartUploadResult><!-- <UploadId>commented</UploadId> --></InitiateMultipartUploadResult>") {
+		t.Fail("ParseInitiateMultipartUploadXml must ignore commented tags")
+	}
+
+	// 4. Excessive nesting depth (> 64) MUST fail closed with LimitExceeded.
+	let deepSb = StringBuilder.New()
+	var d: I64 = 0
+	for d < 72 {
+		deepSb.Append("<a>")
+		d += 1
+	}
+	d = 0
+	for d < 72 {
+		deepSb.Append("</a>")
+		d += 1
+	}
+	let deepXml = deepSb.Build()
+	match ParseListObjectsV2Xml(deepXml) {
+		.Ok(_) => t.Fail("deeply nested XML must fail")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded for deep XML, got: " + e.ToString())
+	}
+
+	// 5. Valid advanced XML: CDATA, attributes with '>', comments, hex/dec unicode entities, UTF-8 BOM, xmlns on multipart.
+	let validCdataXml = BytesToString([0xEF as U8, 0xBB as U8, 0xBF as U8]) +
+		#"<?xml version="1.0" encoding="UTF-8"?>"# +
+		#"<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/" data-cmp="a>b">"# +
+		"<!-- bucket metadata --><Name>cdata-bkt</Name><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>" +
+		#"<Contents><Key><![CDATA[raw/<tag>&"literal"]]></Key><ETag>&quot;e1&quot;</ETag><Size>42</Size><StorageClass>&#x4E2D;&#33;STANDARD</StorageClass></Contents>"# +
+		"</ListBucketResult>"
+	let parsed = match ParseListObjectsV2Xml(validCdataXml) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("valid CDATA/BOM XML failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(parsed.name, "cdata-bkt")
+	t.Equal(parsed.contents.Len(), 1)
+	t.Equal(parsed.contents[0].key, #"raw/<tag>&"literal""#)
+	t.Equal(parsed.contents[0].storageClass, "中!STANDARD")
+
+	let mpInitXml = #"<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>b</Bucket><Key>k</Key><UploadId>up-77</UploadId></InitiateMultipartUploadResult>"#
+	match ParseInitiateMultipartUploadXml(mpInitXml) {
+		.Ok(out) => {
+			t.Equal(out.bucket, "b")
+			t.Equal(out.key, "k")
+			t.Equal(out.uploadId, "up-77")
+		}
+		.Err(e) => t.Fail("valid xmlns InitiateMultipartUploadResult failed: " + e.ToString())
+	}
+
+	let mpCompXml = #"<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Location>https://b.s3.amazonaws.com/k</Location><Bucket>b</Bucket><Key>k</Key><ETag>&quot;done-1&quot;</ETag></CompleteMultipartUploadResult>"#
+	match ParseCompleteMultipartUploadXml(mpCompXml) {
+		.Ok(out) => {
+			t.Equal(out.etag, #""done-1""#)
+			t.Equal(out.location, "https://b.s3.amazonaws.com/k")
+		}
+		.Err(e) => t.Fail("valid xmlns CompleteMultipartUploadResult failed: " + e.ToString())
+	}
+
+	// XmlUnescape directly refuses to emit NUL or surrogates
+	t.Equal(XmlUnescape("&#0;&#xD800;&#x41;"), "&#0;&#xD800;A")
+}
+
+@Test
+fun TestTortureInputInjectionAndMultipartSecurityGuards(t: ^testing.Test) {
+	let cfg = S3Config.Minio("http://127.0.0.1:9000", "AKIA", "SECRET")
+
+	// 1. Object key path traversal & control character guards
+	let badKeys: List[String] = [
+		"..",
+		"../other-bucket/secret.txt",
+		"a/../b",
+		"a/b/..",
+		"/../escape",
+		"..\\escape",
+		#"a\..\b"#,
+		"key\0null",
+		"key\r\nX-Injected: 1",
+		"key\nline",
+		"key\rline",
+		"key\ttab",
+		"key" + BytesToString([0x1F as U8]),
+		"key" + BytesToString([0x7F as U8]),
+	]
+	let keyTooLongSb = StringBuilder.WithCapacity(1025)
+	var ki: I64 = 0
+	for ki < 1025 {
+		keyTooLongSb.AppendByte(b'k')
+		ki += 1
+	}
+	badKeys.Push(keyTooLongSb.Build())
+
+	var i: I64 = 0
+	for i < badKeys.Len() {
+		match ResolveRequestTarget(cfg, "valid-bucket", badKeys[i]) {
+			.Ok(_) => t.Fail("expected bad object key rejection at index " + i.ToString())
+			.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for bad key")
+		}
+		match PresignGetAt(cfg, "valid-bucket", badKeys[i], 60, AWS_TEST_DATE) {
+			.Ok(_) => t.Fail("expected PresignGetAt bad key rejection at index " + i.ToString())
+			.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput from PresignGetAt")
+		}
+		i += 1
+	}
+
+	// Legitimate keys with ".." inside a filename (not a traversal segment), spaces, UTF-8, or exact 1024 bytes succeed.
+	let maxKeySb = StringBuilder.WithCapacity(1024)
+	ki = 0
+	for ki < 1024 {
+		maxKeySb.AppendByte(b'k')
+		ki += 1
+	}
+	let goodKeys: List[String] = [
+		"", "a..b/c..d.txt", "dir/my file (1).txt", "中文/数据.parquet", maxKeySb.Build(),
+	]
+	i = 0
+	for i < goodKeys.Len() {
+		if let .Err(e) = ResolveRequestTarget(cfg, "valid-bucket", goodKeys[i]) {
+			t.Fail("valid key rejected at index " + i.ToString() + ": " + e.ToString())
+		}
+		i += 1
+	}
+
+	// 2. Bucket dot-hyphen adjacency rejected
+	let extraBadBuckets: List[String] = ["a-.b", "a.-b"]
+	i = 0
+	for i < extraBadBuckets.Len() {
+		if let .Ok(_) = ValidateBucketName(extraBadBuckets[i]) {
+			t.Fail("expected invalid bucket rejection: " + extraBadBuckets[i])
+		}
+		i += 1
+	}
+
+	// 3. Endpoint authority / basePath / IPv6 injection guards
+	let badEndpoints: List[String] = [
+		"http://127.0.0.1\r\nX-Evil: 1",
+		"http://127.0.0.1\0:9000",
+		"http://user:pass@127.0.0.1:9000",
+		"http://127.0.0.1?evil=1",
+		"http://127.0.0.1#frag",
+		"http://127.0.0.1:9000/base/../escape",
+		"http://127.0.0.1:9000/base?q=1",
+		"http://[not-ipv6]:9000",
+		"http://[::1\r\n]:9000",
+	]
+	i = 0
+	for i < badEndpoints.Len() {
+		let badCfg = S3Config.Minio(badEndpoints[i], "AKIA", "SECRET")
+		if let .Ok(_) = ResolveRequestTarget(badCfg, "valid-bucket", "obj.txt") {
+			t.Fail("expected bad endpoint rejection: " + badEndpoints[i])
+		}
+		if let .Ok(_) = PresignGetAt(badCfg, "valid-bucket", "obj.txt", 60, AWS_TEST_DATE) {
+			t.Fail("expected PresignGetAt bad endpoint rejection: " + badEndpoints[i])
+		}
+		i += 1
+	}
+
+	// 4. SigV4 credential/scope/header/method/path injection guards
+	let baseHdrs: Map[String, String] = [:]
+	baseHdrs.Set("Host", "examplebucket.s3.amazonaws.com")
+	let emptyQ: List[QueryParam] = []
+
+	let badReqs: List[SigV4Request] = [
+		SigV4Request{
+			method: "GET"
+			path: "/k"
+			query: emptyQ
+			headers: baseHdrs
+			payloadHash: EMPTY_SHA256_HEX
+			accessKey: "AK"
+			secretKey: "SK"
+			sessionToken: ""
+			region: ""
+			service: "s3"
+			amzDate: AWS_TEST_DATE
+		},
+		SigV4Request{
+			method: "GET"
+			path: "/k"
+			query: emptyQ
+			headers: baseHdrs
+			payloadHash: EMPTY_SHA256_HEX
+			accessKey: "AK"
+			secretKey: "SK"
+			sessionToken: ""
+			region: "us-east-1/evil"
+			service: "s3"
+			amzDate: AWS_TEST_DATE
+		},
+		SigV4Request{
+			method: "GET"
+			path: "/k"
+			query: emptyQ
+			headers: baseHdrs
+			payloadHash: EMPTY_SHA256_HEX
+			accessKey: "AK"
+			secretKey: "SK"
+			sessionToken: ""
+			region: "us-east-1\r\nX: 1"
+			service: "s3"
+			amzDate: AWS_TEST_DATE
+		},
+		SigV4Request{
+			method: "GET"
+			path: "/k"
+			query: emptyQ
+			headers: baseHdrs
+			payloadHash: EMPTY_SHA256_HEX
+			accessKey: "AK"
+			secretKey: "SK"
+			sessionToken: ""
+			region: "us-east-1"
+			service: "s3/evil"
+			amzDate: AWS_TEST_DATE
+		},
+		SigV4Request{
+			method: "GET"
+			path: "/k"
+			query: emptyQ
+			headers: baseHdrs
+			payloadHash: EMPTY_SHA256_HEX
+			accessKey: ""
+			secretKey: "SK"
+			sessionToken: ""
+			region: "us-east-1"
+			service: "s3"
+			amzDate: AWS_TEST_DATE
+		},
+		SigV4Request{
+			method: "GET"
+			path: "/k"
+			query: emptyQ
+			headers: baseHdrs
+			payloadHash: EMPTY_SHA256_HEX
+			accessKey: "AK,SignedHeaders=evil"
+			secretKey: "SK"
+			sessionToken: ""
+			region: "us-east-1"
+			service: "s3"
+			amzDate: AWS_TEST_DATE
+		},
+		SigV4Request{
+			method: "GET"
+			path: "/k"
+			query: emptyQ
+			headers: baseHdrs
+			payloadHash: EMPTY_SHA256_HEX
+			accessKey: "AK/evil"
+			secretKey: "SK"
+			sessionToken: ""
+			region: "us-east-1"
+			service: "s3"
+			amzDate: AWS_TEST_DATE
+		},
+		SigV4Request{
+			method: "GET"
+			path: "/k"
+			query: emptyQ
+			headers: baseHdrs
+			payloadHash: EMPTY_SHA256_HEX
+			accessKey: "AK"
+			secretKey: "SK"
+			sessionToken: "tok\r\nX-Evil: 1"
+			region: "us-east-1"
+			service: "s3"
+			amzDate: AWS_TEST_DATE
+		},
+		SigV4Request{
+			method: "GET"
+			path: "/k"
+			query: emptyQ
+			headers: baseHdrs
+			payloadHash: "abc\r\nX-Evil: 1"
+			accessKey: "AK"
+			secretKey: "SK"
+			sessionToken: ""
+			region: "us-east-1"
+			service: "s3"
+			amzDate: AWS_TEST_DATE
+		},
+		SigV4Request{
+			method: "GET\r\nX-Evil: 1"
+			path: "/k"
+			query: emptyQ
+			headers: baseHdrs
+			payloadHash: EMPTY_SHA256_HEX
+			accessKey: "AK"
+			secretKey: "SK"
+			sessionToken: ""
+			region: "us-east-1"
+			service: "s3"
+			amzDate: AWS_TEST_DATE
+		},
+		SigV4Request{
+			method: "GET"
+			path: "/k\r\nX-Evil: 1"
+			query: emptyQ
+			headers: baseHdrs
+			payloadHash: EMPTY_SHA256_HEX
+			accessKey: "AK"
+			secretKey: "SK"
+			sessionToken: ""
+			region: "us-east-1"
+			service: "s3"
+			amzDate: AWS_TEST_DATE
+		},
+		SigV4Request{
+			method: "GET"
+			path: "/k\0null"
+			query: emptyQ
+			headers: baseHdrs
+			payloadHash: EMPTY_SHA256_HEX
+			accessKey: "AK"
+			secretKey: "SK"
+			sessionToken: ""
+			region: "us-east-1"
+			service: "s3"
+			amzDate: AWS_TEST_DATE
+		},
+	]
+	i = 0
+	for i < badReqs.Len() {
+		match SignRequest(badReqs[i]) {
+			.Ok(_) => t.Fail("SignRequest accepted injected request at index " + i.ToString())
+			.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput from SignRequest")
+		}
+		i += 1
+	}
+
+	// CRLF/NUL/control-char header injection directly into SignRequest
+	let evilHdr: Map[String, String] = [:]
+	evilHdr.Set("Host", "examplebucket.s3.amazonaws.com")
+	evilHdr.Set("x-amz-meta-note", "ok\r\nX-Injected: yes")
+	match SignRequest(SigV4Request{
+		method: "PUT"
+		path: "/k"
+		query: emptyQ
+		headers: evilHdr
+		payloadHash: EMPTY_SHA256_HEX
+		accessKey: "AK"
+		secretKey: "SK"
+		sessionToken: ""
+		region: "us-east-1"
+		service: "s3"
+		amzDate: AWS_TEST_DATE
+	}) {
+		.Ok(_) => t.Fail("SignRequest accepted CRLF in x-amz-meta header")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for CRLF metadata header")
+	}
+
+	// 5. Object Lock WORM calendar validation guards
+	let badLockDates: List[String] = [
+		"2027-02-29T00:00:00Z",
+		"2027-13-01T00:00:00Z",
+		"2027-04-31T00:00:00Z",
+		"2027-06-30T24:00:00Z",
+		"2027-06-30T00:60:00Z",
+		"2027-06-30T00:00:60Z",
+		"2027-06-30T00:00:00Z\r\nEvil: 1",
+	]
+	i = 0
+	for i < badLockDates.Len() {
+		match ValidateObjectLockConfig(ObjectLockConfig{ mode: .Compliance; retainUntilDate: badLockDates[i] }) {
+			.Ok(_) => t.Fail("expected bad ObjectLock retainUntilDate rejection: " + badLockDates[i])
+			.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for bad lock date")
+		}
+		i += 1
+	}
+	if let .Err(e) = ValidateObjectLockConfig(ObjectLockConfig{ mode: .Governance; retainUntilDate: "2028-02-29T23:59:59.123Z" }) {
+		t.Fail("valid leap-day ObjectLock date should succeed: " + e.ToString())
+	}
+
+	// 6. CompleteMultipartUpload XML injection escaping & ETag/PartNumber/UploadId guards
+	let evilEtag = "abc</ETag></Part><Part><PartNumber>99</PartNumber><ETag>evil & 'inject'"
+	let escapedXml = match BuildCompleteMultipartUploadXml([CompletedPart{ partNumber: 1; etag: evilEtag }]) {
+		.Ok(x) => x
+		.Err(e) => {
+			t.Fail("BuildCompleteMultipartUploadXml failed on escapable ETag: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!escapedXml.Contains("<PartNumber>99</PartNumber>"), "XML injection must be escaped in ETag")
+	t.Assert(escapedXml.Contains("&lt;/ETag&gt;"), "angle brackets must be XML-escaped")
+	t.Assert(escapedXml.Contains("&amp;"), "ampersand must be XML-escaped")
+	t.Assert(escapedXml.Contains("&apos;"), "apostrophe must be XML-escaped")
+	if let .Err(e) = ValidateXmlDocument(escapedXml) {
+		t.Fail("escaped CompleteMultipartUpload XML must validate cleanly: " + e.ToString())
+	}
+
+	// Control characters (CR/LF/NUL) in ETag or bad partNumber MUST fail closed!
+	let badParts: List[CompletedPart] = [
+		CompletedPart{ partNumber: 0; etag: "e1" },
+		CompletedPart{ partNumber: -5; etag: "e1" },
+		CompletedPart{ partNumber: 10001; etag: "e1" },
+		CompletedPart{ partNumber: 1; etag: "   " },
+		CompletedPart{ partNumber: 1; etag: "etag\r\nEvil: 1" },
+		CompletedPart{ partNumber: 1; etag: "etag\0null" },
+	]
+	i = 0
+	for i < badParts.Len() {
+		match BuildCompleteMultipartUploadXml([badParts[i]]) {
+			.Ok(_) => t.Fail("expected bad CompletedPart rejection at index " + i.ToString())
+			.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for bad CompletedPart")
+		}
+		i += 1
+	}
+
+	// UploadId validation guards
+	let badUploadIds: List[String] = [
+		"",
+		"   ",
+		"up\r\nEvil: 1",
+		"up\n1",
+		"up\0null",
+		"up" + BytesToString([0x1F as U8]),
+	]
+	i = 0
+	for i < badUploadIds.Len() {
+		match ValidateUploadId(badUploadIds[i]) {
+			.Ok(_) => t.Fail("expected bad uploadId rejection at index " + i.ToString())
+			.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for bad uploadId")
+		}
+		i += 1
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestTortureHttpWireSmugglingAndClientValidation(t: ^testing.Test) {
+	// 1. Client-level pre-transport rejection for CRLF Content-Type, path traversal key, CRLF uploadId, negative partSize.
+	let offlineClient = S3Client.New(S3Config.Minio("http://127.0.0.1:1", "AKIA", "SECRET"))
+		.WithTimeoutMs(200)
+	match offlineClient.PutObject("valid-bkt", "obj.txt", "hi", "text/plain\r\nX-Evil: 1") {
+		.Ok(_) => t.Fail("CRLF Content-Type must be rejected")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for CRLF Content-Type")
+	}
+	match offlineClient.GetObject("valid-bkt", "../other-bucket/secret.txt") {
+		.Ok(_) => t.Fail("path traversal key must be rejected")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for traversal key")
+	}
+	match offlineClient.AbortMultipartUpload("valid-bkt", "obj.txt", "id\r\nEvil: 1") {
+		.Ok(_) => t.Fail("CRLF uploadId must be rejected")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for CRLF uploadId")
+	}
+	match MultipartUploader.Start(offlineClient, "valid-bkt", "obj.txt", "application/octet-stream", -1, .None) {
+		.Ok(_) => t.Fail("negative partSize must be rejected")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for negative partSize")
+	}
+
+	// 2. Wire-level HTTP smuggling & HTTP/1.0 / multi-token Connection: close keep-alive guards.
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0 as U16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.message)
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		let responses: List[String] = [
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+			"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\nv1.0",
+			"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive, close\r\n\r\nclosed",
+		]
+		// Case 0: Smuggling attempt — BOTH Transfer-Encoding: chunked AND Content-Length
+		// Case 1: HTTP/1.0 response without Connection: keep-alive (must NOT be pooled!)
+		// Case 2: HTTP/1.1 response with multi-token Connection: keep-alive, close (must NOT be pooled!)
+		var idx: I64 = 0
+		for idx < responses.Len() {
+			match listener.Accept() {
+				.Ok(c) => {
+					var conn = c
+					conn.SetReadTimeout(time.Duration.FromMillis(2000))
+					_ = MockReadHttpRequest(conn)
+					_ = SendAllTcp(conn, responses[idx])
+					conn.Close()
+				}
+				.Err(_) => return -1
+			}
+			idx += 1
+		}
+		responses.Len()
+	}
+
+	let client = S3Client.New(S3Config.Minio("http://127.0.0.1:" + port.ToString(), "AKIA", "SECRET"))
+		.WithTimeoutMs(2000)
+		.WithKeepAlive(true)
+	defer {
+		client.Close()
+	}
+
+	// Case 0: Conflicting Transfer-Encoding + Content-Length MUST fail closed with .Protocol
+	match client.GetObject("bkt", "smuggle") {
+		.Ok(_) => t.Fail("expected conflicting Transfer-Encoding + Content-Length to fail")
+		.Err(e) => t.Assert(e.kind == .Protocol, "expected Protocol error for smuggling headers, got: " + e.ToString())
+	}
+	t.Equal(client.IdleConnCount(), 0, "smuggling connection must not be pooled")
+
+	// Case 1: HTTP/1.0 without keep-alive succeeds and is NOT pooled
+	match client.GetObject("bkt", "http10") {
+		.Ok(out) => t.Equal(out.body, "v1.0")
+		.Err(e) => t.Fail("HTTP/1.0 GET failed: " + e.ToString())
+	}
+	t.Equal(client.IdleConnCount(), 0, "HTTP/1.0 connection without keep-alive must not be pooled")
+
+	// Case 2: HTTP/1.1 with Connection: keep-alive, close succeeds and is NOT pooled
+	match client.GetObject("bkt", "multi-close") {
+		.Ok(out) => t.Equal(out.body, "closed")
+		.Err(e) => t.Fail("multi-token close GET failed: " + e.ToString())
+	}
+	t.Equal(client.IdleConnCount(), 0, "Connection: keep-alive, close must not be pooled")
+
+	client.Close()
+	let served = srvTask.Join()
+	listener.Close()
+	t.Equal(served, 3 as I64)
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestTortureConcurrentSigV4PresignXmlValidationRaceStress(t: ^testing.Test) {
+	let workerCount: I64 = 8
+	let roundsPerWorker: I64 = 50
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workerCount {
+		let wid = w
+		tasks.Push(spawn {
+			let awsCfg = S3Config.Aws("us-east-1", AWS_TEST_ACCESS_KEY, AWS_TEST_SECRET_KEY)
+			let minioCfg = S3Config.Minio("http://127.0.0.1:9000", "minioadmin", "miniosecret")
+				.WithSessionToken("sts/tok+" + wid.ToString())
+			let listXml = #"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>bkt</Name><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>k/a &amp; b.txt</Key><ETag>&quot;abc&quot;</ETag><Size>123</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>"#
+			let errXml = "<Error><Code>AccessDenied</Code><Message>Denied</Message><RequestId>R1</RequestId></Error>"
+			let xxeXml = #"<!DOCTYPE x [<!ENTITY a "lol">]><Error><Code>&a;</Code></Error>"#
+
+			var okCount: I64 = 0
+			var r: I64 = 0
+			for r < roundsPerWorker {
+				// 1. Official SigV4 Vector 1
+				let h1: Map[String, String] = [:]
+				h1.Set("Host", "examplebucket.s3.amazonaws.com")
+				h1.Set("Range", "bytes=0-9")
+				let emptyQ: List[QueryParam] = []
+				match SignRequest(SigV4Request{
+					method: "GET"
+					path: "/test.txt"
+					query: emptyQ
+					headers: h1
+					payloadHash: EMPTY_SHA256_HEX
+					accessKey: AWS_TEST_ACCESS_KEY
+					secretKey: AWS_TEST_SECRET_KEY
+					sessionToken: ""
+					region: "us-east-1"
+					service: "s3"
+					amzDate: AWS_TEST_DATE
+				}) {
+					.Ok(res) => {
+						if res.signature != "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41" {
+							return -1
+						}
+					}
+					.Err(_) => return -2
+				}
+
+				// 2. Presigned URLs (AWS official vector + MinIO STS)
+				match PresignGetAt(awsCfg, "examplebucket", "test.txt", 86400, AWS_TEST_DATE) {
+					.Ok(u) => {
+						if !u.EndsWith("aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404") {
+							return -3
+						}
+					}
+					.Err(_) => return -4
+				}
+				match PresignPutAt(
+					minioCfg,
+					"uploads",
+					"w/" + wid.ToString() + "/" + r.ToString() + ".bin",
+					3600,
+					"20261229T120000Z",
+				) {
+					.Ok(u) => {
+						if !u.Contains("X-Amz-Signature=") {
+							return -5
+						}
+					}
+					.Err(_) => return -6
+				}
+
+				// 3. XML parsing & XXE fail-closed checks
+				match ParseListObjectsV2Xml(listXml) {
+					.Ok(lo) => {
+						if lo.contents.Len() != 1 || lo.contents[0].key != "k/a & b.txt" {
+							return -7
+						}
+					}
+					.Err(_) => return -8
+				}
+				match ParseErrorXml(errXml, 403) {
+					.Ok(se) => {
+						if se.code != "AccessDenied" {
+							return -9
+						}
+					}
+					.Err(_) => return -10
+				}
+				if let .Ok(_) = ParseErrorXml(xxeXml, 400) {
+					return -11
+				}
+
+				// 4. Multipart XML build + validation guards
+				match BuildCompleteMultipartUploadXml([
+					CompletedPart{ partNumber: 2; etag: #""p2""# },
+					CompletedPart{ partNumber: 1; etag: #""p1""# },
+				]) {
+					.Ok(mx) => {
+						if !mx.Contains("<PartNumber>1</PartNumber>") {
+							return -12
+						}
+					}
+					.Err(_) => return -13
+				}
+				if let .Ok(_) = ResolveRequestTarget(minioCfg, "uploads", "../escape") {
+					return -14
+				}
+				okCount += 1
+				r += 1
+			}
+			okCount
+		})
+
+		w += 1
+	}
+
+	var totalOk: I64 = 0
+	var ti: I64 = 0
+	for ti < tasks.Len() {
+		let res = tasks[ti].Join()
+		t.Equal(res, roundsPerWorker, "worker " + ti.ToString() + " failed with code " + res.ToString())
+		totalOk += res
+		ti += 1
+	}
+	t.Equal(totalOk, workerCount * roundsPerWorker)
+}

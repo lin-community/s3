@@ -15,9 +15,42 @@ pub struct RequestTarget {
 	pub baseUrl: String
 }
 
+const MAX_XML_BYTES: I64 = 16777216
+const MAX_XML_DEPTH: I64 = 64
+
+fun IsValidHostChar(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'.'
+}
+
+fun IsValidIpv6LiteralInner(s: String) -> Bool {
+	if s.Len() == 0 {
+		return false
+	}
+	var hasColon = false
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b':' {
+			hasColon = true
+		} else if !((b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F') || b == b'.') {
+			return false
+		}
+		i += 1
+	}
+	hasColon
+}
+
+fun IsReservedSigV4QueryKey(key: String) -> Bool {
+	let lk = AsciiToLower(key)
+	lk == "x-amz-algorithm" || lk == "x-amz-credential" || lk == "x-amz-date" ||
+		lk == "x-amz-expires" || lk == "x-amz-signedheaders" || lk == "x-amz-signature" ||
+		lk == "x-amz-security-token"
+}
+
 /// Resolves an `S3Config`, `bucket`, and `key` into a concrete HTTP target (path-style or virtual-hosted-style).
 pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> RequestTarget ! S3Error {
 	try ValidateBucketName(bucket)
+	try ValidateObjectKey(key)
 	let ep = TrimSpaces(cfg.endpoint)
 	var scheme = ""
 	var rest = ""
@@ -48,11 +81,36 @@ pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Requ
 		return .Err(S3Error.New(.InvalidConfig, "empty host in endpoint"))
 	}
 
+	// Reject CRLF/NUL in authority as header injection and reject userinfo/query/fragment delimiters.
+	var ai: I64 = 0
+	for ai < authority.Len() {
+		let ab = authority.ByteAt(ai)
+		if ab == b'\r' || ab == b'\n' || ab == 0 as U8 {
+			return .Err(S3Error.New(.InvalidInput, "invalid endpoint host header: CRLF/NUL injection rejected"))
+		}
+		if ab <= 0x20 as U8 || ab == 0x7F as U8 || ab == b'@' || ab == b'?' || ab == b'#' || ab == b'\\' {
+			return .Err(S3Error.New(.InvalidConfig, "invalid character in endpoint authority"))
+		}
+		ai += 1
+	}
+
 	// Optional endpoint base path (strip trailing slash)
 	var basePath = if slash < rest.Len() {
 		rest[slash..rest.Len()]
 	} else {
 		""
+	}
+	if basePath.Len() > 0 {
+		var bpi: I64 = 0
+		for bpi < basePath.Len() {
+			let bb = basePath.ByteAt(bpi)
+			if bb == b'\r' || bb == b'\n' || bb == 0 as U8 || bb < 0x20 as U8 ||
+					bb == 0x7F as U8 || bb == b'?' || bb == b'#' || bb == b'\\' {
+				return .Err(S3Error.New(.InvalidConfig, "invalid character in endpoint base path"))
+			}
+			bpi += 1
+		}
+		try ValidateObjectKey(basePath)
 	}
 	for basePath.Len() > 0 && basePath.ByteAt(basePath.Len() - 1) == b'/' {
 		basePath = basePath[0..basePath.Len() - 1]
@@ -68,6 +126,9 @@ pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Requ
 		}
 		if closeBracket == 1 {
 			return .Err(S3Error.New(.InvalidConfig, "empty IPv6 host in endpoint"))
+		}
+		if !IsValidIpv6LiteralInner(authority[1..closeBracket]) {
+			return .Err(S3Error.New(.InvalidConfig, "invalid IPv6 host literal in endpoint"))
 		}
 		epHost = authority[0..closeBracket + 1]
 		if closeBracket + 1 < authority.Len() {
@@ -95,6 +156,13 @@ pub fun ResolveRequestTarget(cfg: S3Config, bucket: String, key: String) -> Requ
 				.Some(p) => p
 				.None => return .Err(S3Error.New(.InvalidConfig, "invalid port in endpoint"))
 			}
+		}
+		var hi: I64 = 0
+		for hi < epHost.Len() {
+			if !IsValidHostChar(epHost.ByteAt(hi)) {
+				return .Err(S3Error.New(.InvalidConfig, "invalid hostname character in endpoint"))
+			}
+			hi += 1
 		}
 	}
 	if epHost.Len() == 0 {
@@ -166,20 +234,28 @@ pub fun PresignUrlAt(
 	if expiresSeconds <= 0 || expiresSeconds > MAX_PRESIGN_EXPIRES {
 		return .Err(S3Error.New(.InvalidInput, "presign expiresSeconds must be in 1..604800"))
 	}
+	let upperMethod = try ValidateHttpMethod(method)
 	let target = try ResolveRequestTarget(cfg, bucket, key)
 	let service = if cfg.service == "" {
 		DEFAULT_SERVICE
 	} else {
 		cfg.service
 	}
+	try ValidateSigV4ScopeToken("region", cfg.region)
+	try ValidateSigV4ScopeToken("service", service)
+	try ValidateAccessKey(cfg.accessKey)
+	try ValidateSessionToken(cfg.sessionToken)
 	let dateStamp = amzDate[0..8]
 	let credScope = dateStamp + "/" + cfg.region + "/" + service + "/aws4_request"
-	let upperMethod = AsciiToUpper(TrimSpaces(method))
 
 	let query: List[QueryParam] = []
 	var qi: I64 = 0
 	for qi < extraQuery.Len() {
-		query.Push(extraQuery[qi])
+		let qp = extraQuery[qi]
+		if qp.key == "" || IsReservedSigV4QueryKey(qp.key) {
+			return .Err(S3Error.New(.InvalidInput, "invalid or reserved presign query parameter: " + qp.key))
+		}
+		query.Push(qp)
 		qi += 1
 	}
 	query.Push(QueryParam.New("X-Amz-Algorithm", SIGV4_ALGORITHM))
@@ -192,7 +268,7 @@ pub fun PresignUrlAt(
 	}
 
 	let canonQuery = CanonicalQueryString(query)
-	let canonHeaders = "host:" + target.hostHeader + "\n"
+	let canonHeaders = "host:" + TrimAllHeaderValue(target.hostHeader) + "\n"
 	let signedHeaders = "host"
 
 	let canonicalRequest = BuildCanonicalRequest(
@@ -262,8 +338,13 @@ pub struct ListObjectsResult {
 	pub commonPrefixes: List[String]
 }
 
+fun IsValidXmlCodePoint(cp: I64) -> Bool {
+	cp == 0x09 || cp == 0x0A || cp == 0x0D || (cp >= 0x20 && cp <= 0xD7FF) ||
+		(cp >= 0xE000 && cp <= 0xFFFD) || (cp >= 0x10000 && cp <= 0x10FFFF)
+}
+
 fun AppendUtf8CodePoint(sb: StringBuilder, cp: I64) {
-	if cp < 0 {
+	if !IsValidXmlCodePoint(cp) {
 		return
 	}
 	if cp <= 0x7F {
@@ -363,12 +444,14 @@ pub fun XmlUnescape(s: String) -> String {
 					let parsed = if ent.ByteAt(1) == b'x' || ent.ByteAt(1) == b'X' {
 						ParseHexI64(ent[2..ent.Len()])
 					} else {
-						ParseI64Strict(ent[1..ent.Len()])
+						ParseUnsignedDecimalI64(ent[1..ent.Len()])
 					}
 					if let .Some(cp) = parsed {
-						AppendUtf8CodePoint(sb, cp)
-						i = semi + 1
-						continue
+						if IsValidXmlCodePoint(cp) {
+							AppendUtf8CodePoint(sb, cp)
+							i = semi + 1
+							continue
+						}
 					}
 				}
 			}
@@ -404,6 +487,295 @@ fun FindByteFrom(s: String, target: U8, start: I64, end: I64) -> I64 {
 	-1
 }
 
+fun FindTagCloseGt(xml: String, start: I64, limit: I64) -> I64 {
+	var i = start
+	var quote: U8 = 0 as U8
+	for i < limit {
+		let b = xml.ByteAt(i)
+		if quote != 0 as U8 {
+			if b == quote {
+				quote = 0 as U8
+			}
+		} else if b == b'"' || b == b'\'' {
+			quote = b
+		} else if b == b'>' {
+			return i
+		} else if b == b'<' {
+			return -1
+		}
+		i += 1
+	}
+	-1
+}
+
+fun ValidateXmlEntityAt(xml: String, ampPos: I64, limit: I64) -> I64 ! S3Error {
+	let semi = FindByteFrom(xml, b';', ampPos + 1, limit)
+	if semi < 0 || semi <= ampPos + 1 || semi - ampPos > 12 {
+		return .Err(S3Error.New(.Parse, "unterminated or invalid XML entity reference"))
+	}
+	let ent = xml[ampPos + 1..semi]
+	if ent == "amp" || ent == "lt" || ent == "gt" || ent == "quot" || ent == "apos" {
+		return .Ok(semi + 1)
+	}
+	if ent.Len() >= 2 && ent.ByteAt(0) == b'#' {
+		let parsed = if ent.ByteAt(1) == b'x' || ent.ByteAt(1) == b'X' {
+			ParseHexI64(ent[2..ent.Len()])
+		} else {
+			ParseUnsignedDecimalI64(ent[1..ent.Len()])
+		}
+		if let .Some(cp) = parsed {
+			if IsValidXmlCodePoint(cp) {
+				return .Ok(semi + 1)
+			}
+		}
+		return .Err(S3Error.New(.Parse, "invalid numeric XML character reference"))
+	}
+	.Err(S3Error.New(.Parse, "unsupported or custom XML entity reference rejected: &" + ent + ";"))
+}
+
+/// Validates an XML document in a single O(n) pass before parsing:
+/// - Rejects oversized documents (> 16 MiB) and excessive nesting depth (> 64)
+/// - Rejects NUL bytes, DTDs (`<!DOCTYPE`), entity declarations (`<!ENTITY`), and custom entity references (XXE / billion laughs)
+/// - Rejects unclosed tags, mismatched closing tags, unclosed comments/PI/CDATA, unclosed quotes, and non-whitespace outside root
+fun ValidateXmlDocument(xml: String) -> Unit ! S3Error {
+	let n = xml.Len()
+	if n == 0 {
+		return .Err(S3Error.New(.Parse, "empty XML document"))
+	}
+	if n > MAX_XML_BYTES {
+		return .Err(S3Error.New(.LimitExceeded, "XML document exceeds 16 MiB limit"))
+	}
+	var pos: I64 = 0
+	// Skip optional UTF-8 BOM
+	if n >= 3 && xml.ByteAt(0) == 0xEF as U8 && xml.ByteAt(1) == 0xBB as U8 && xml.ByteAt(2) == 0xBF as U8 {
+		pos = 3
+	}
+	let openTags: List[String] = []
+	var rootCount: I64 = 0
+
+	for pos < n {
+		let b = xml.ByteAt(pos)
+		if b == 0 as U8 {
+			return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+		}
+		if b != b'<' {
+			if openTags.Len() == 0 {
+				if !IsAsciiSpace(b) {
+					return .Err(S3Error.New(.Parse, "unexpected text outside XML root element"))
+				}
+				pos += 1
+				continue
+			}
+			if b == b'&' {
+				pos = try ValidateXmlEntityAt(xml, pos, n)
+				continue
+			}
+			pos += 1
+			continue
+		}
+
+		// Starts with '<'
+		if pos + 1 >= n {
+			return .Err(S3Error.New(.Parse, "unclosed '<' in XML"))
+		}
+		let nextCh = xml.ByteAt(pos + 1)
+		if nextCh == b'?' {
+			let piEnd = FindSubstringFrom(xml, "?>", pos + 2)
+			if piEnd < 0 {
+				return .Err(S3Error.New(.Parse, "unclosed XML processing instruction"))
+			}
+			var scan = pos + 2
+			for scan < piEnd {
+				if xml.ByteAt(scan) == 0 as U8 {
+					return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+				}
+				scan += 1
+			}
+			pos = piEnd + 2
+			continue
+		}
+		if nextCh == b'!' {
+			if pos + 4 <= n && xml[pos..pos + 4] == "<!--" {
+				let cEnd = FindSubstringFrom(xml, "-->", pos + 4)
+				if cEnd < 0 {
+					return .Err(S3Error.New(.Parse, "unclosed XML comment"))
+				}
+				var scan = pos + 4
+				for scan < cEnd {
+					if xml.ByteAt(scan) == 0 as U8 {
+						return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+					}
+					scan += 1
+				}
+				pos = cEnd + 3
+				continue
+			}
+			if pos + 9 <= n && xml[pos..pos + 9] == "<![CDATA[" {
+				if openTags.Len() == 0 {
+					return .Err(S3Error.New(.Parse, "CDATA section outside XML root element"))
+				}
+				let cdEnd = FindSubstringFrom(xml, "]]>", pos + 9)
+				if cdEnd < 0 {
+					return .Err(S3Error.New(.Parse, "unclosed XML CDATA section"))
+				}
+				var scan = pos + 9
+				for scan < cdEnd {
+					if xml.ByteAt(scan) == 0 as U8 {
+						return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+					}
+					scan += 1
+				}
+				pos = cdEnd + 3
+				continue
+			}
+			// Fail closed on <!DOCTYPE, <!ENTITY, <!ELEMENT, <!ATTLIST, <!NOTATION, etc.
+			return .Err(S3Error.New(.Parse, "XML DTD/DOCTYPE/ENTITY declarations are forbidden"))
+		}
+		if nextCh == b'/' {
+			var closeEnd = pos + 2
+			for closeEnd < n && !IsXmlNameDelimiter(xml.ByteAt(closeEnd)) {
+				let cb = xml.ByteAt(closeEnd)
+				if cb == 0 as U8 || cb == b'<' {
+					return .Err(S3Error.New(.Parse, "malformed XML closing tag"))
+				}
+				closeEnd += 1
+			}
+			if closeEnd == pos + 2 {
+				return .Err(S3Error.New(.Parse, "empty XML closing tag"))
+			}
+			let closeName = xml[pos + 2..closeEnd]
+			var ws = closeEnd
+			for ws < n && IsAsciiSpace(xml.ByteAt(ws)) {
+				ws += 1
+			}
+			if ws >= n || xml.ByteAt(ws) != b'>' {
+				return .Err(S3Error.New(.Parse, "malformed XML closing tag"))
+			}
+			if openTags.Len() == 0 {
+				return .Err(S3Error.New(.Parse, "unexpected XML closing tag </" + closeName + ">"))
+			}
+			let expected = openTags[openTags.Len() - 1]
+			_ = openTags.Pop()
+			if expected != closeName {
+				return .Err(S3Error.New(
+					.Parse,
+					"mismatched XML closing tag: expected </" + expected + ">, got </" + closeName + ">",
+				))
+			}
+			pos = ws + 1
+			continue
+		}
+
+		// Opening or self-closing tag
+		if openTags.Len() == 0 {
+			rootCount += 1
+			if rootCount > 1 {
+				return .Err(S3Error.New(.Parse, "multiple root elements in XML"))
+			}
+		}
+		var nameEnd = pos + 1
+		for nameEnd < n && !IsXmlNameDelimiter(xml.ByteAt(nameEnd)) {
+			let nb = xml.ByteAt(nameEnd)
+			if nb == 0 as U8 || nb == b'<' || nb == b'=' || nb == b'"' || nb == b'\'' {
+				return .Err(S3Error.New(.Parse, "malformed XML element name"))
+			}
+			nameEnd += 1
+		}
+		if nameEnd == pos + 1 {
+			return .Err(S3Error.New(.Parse, "empty XML tag name"))
+		}
+		let tagName = xml[pos + 1..nameEnd]
+		var scan = nameEnd
+		var quote: U8 = 0 as U8
+		var gt: I64 = -1
+		for scan < n {
+			let ch = xml.ByteAt(scan)
+			if ch == 0 as U8 {
+				return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+			}
+			if quote != 0 as U8 {
+				if ch == quote {
+					quote = 0 as U8
+				} else if ch == b'&' {
+					scan = try ValidateXmlEntityAt(xml, scan, n)
+					continue
+				}
+			} else if ch == b'"' || ch == b'\'' {
+				quote = ch
+			} else if ch == b'<' {
+				return .Err(S3Error.New(.Parse, "unexpected '<' inside XML tag"))
+			} else if ch == b'>' {
+				gt = scan
+				break
+			}
+			scan += 1
+		}
+		if gt < 0 || quote != 0 as U8 {
+			return .Err(S3Error.New(.Parse, "unclosed XML opening tag <" + tagName + ">"))
+		}
+		let selfClosing = gt > nameEnd && xml.ByteAt(gt - 1) == b'/'
+		if !selfClosing {
+			if openTags.Len() >= MAX_XML_DEPTH {
+				return .Err(S3Error.New(.LimitExceeded, "XML nesting depth exceeds maximum limit"))
+			}
+			openTags.Push(tagName)
+		}
+		pos = gt + 1
+	}
+
+	if openTags.Len() != 0 {
+		return .Err(S3Error.New(.Parse, "unclosed XML element <" + openTags[openTags.Len() - 1] + ">"))
+	}
+	if rootCount == 0 {
+		return .Err(S3Error.New(.Parse, "missing root element in XML"))
+	}
+	.Ok(.())
+}
+
+/// Extracts and unescapes the text content of a validated XML element span, preserving CDATA verbatim.
+fun ExtractXmlElementText(xml: String, start: I64, end: I64) -> String {
+	if end <= start {
+		return ""
+	}
+	// Fast path: no `<` (no CDATA/comments) -> directly unescape slice
+	if FindByteFrom(xml, b'<', start, end) < 0 {
+		return XmlUnescape(xml[start..end])
+	}
+	let sb = StringBuilder.WithCapacity(end - start)
+	var pos = start
+	for pos < end {
+		let lt = FindByteFrom(xml, b'<', pos, end)
+		if lt < 0 {
+			sb.Append(XmlUnescape(xml[pos..end]))
+			break
+		}
+		if lt > pos {
+			sb.Append(XmlUnescape(xml[pos..lt]))
+		}
+		if lt + 9 <= end && xml[lt..lt + 9] == "<![CDATA[" {
+			let cdEnd = FindSubstringFrom(xml, "]]>", lt + 9)
+			if cdEnd < 0 || cdEnd + 3 > end {
+				break
+			}
+			sb.Append(xml[lt + 9..cdEnd])
+			pos = cdEnd + 3
+		} else if lt + 4 <= end && xml[lt..lt + 4] == "<!--" {
+			let cEnd = FindSubstringFrom(xml, "-->", lt + 4)
+			if cEnd < 0 || cEnd + 3 > end {
+				break
+			}
+			pos = cEnd + 3
+		} else {
+			let gt = FindTagCloseGt(xml, lt + 1, end)
+			if gt < 0 {
+				break
+			}
+			pos = gt + 1
+		}
+	}
+	sb.Build()
+}
+
 /// Scans the next XML element starting at or after `fromPos` within `[fromPos, limit)`.
 /// Handles comments (`<!-- ... -->`), processing instructions (`<? ... ?>`), CDATA, self-closing tags,
 /// and nested elements with the same tag name.
@@ -424,7 +796,7 @@ fun NextXmlElement(xml: String, fromPos: I64, limit: I64) -> ?XmlElementSpan {
 			pos = piEnd + 2
 			continue
 		}
-		// Skip comments `<!--...-->` or declarations `<!...>`
+		// Skip comments `<!--...-->` and CDATA `<![CDATA[...]]>`; fail closed on any DTD declaration
 		if nextCh == b'!' {
 			if lt + 4 <= limit && xml[lt..lt + 4] == "<!--" {
 				let cEnd = FindSubstringFrom(xml, "-->", lt + 4)
@@ -434,12 +806,15 @@ fun NextXmlElement(xml: String, fromPos: I64, limit: I64) -> ?XmlElementSpan {
 				pos = cEnd + 3
 				continue
 			}
-			let gtDecl = FindByteFrom(xml, b'>', lt + 2, limit)
-			if gtDecl < 0 {
-				return .None
+			if lt + 9 <= limit && xml[lt..lt + 9] == "<![CDATA[" {
+				let cdEnd = FindSubstringFrom(xml, "]]>", lt + 9)
+				if cdEnd < 0 || cdEnd + 3 > limit {
+					return .None
+				}
+				pos = cdEnd + 3
+				continue
 			}
-			pos = gtDecl + 1
-			continue
+			return .None
 		}
 		// Unexpected closing tag inside current scope: stop scanning siblings
 		if nextCh == b'/' {
@@ -456,7 +831,7 @@ fun NextXmlElement(xml: String, fromPos: I64, limit: I64) -> ?XmlElementSpan {
 			continue
 		}
 		let name = xml[lt + 1..nameEnd]
-		let gt = FindByteFrom(xml, b'>', nameEnd, limit)
+		let gt = FindTagCloseGt(xml, nameEnd, limit)
 		if gt < 0 {
 			return .None
 		}
@@ -490,12 +865,15 @@ fun NextXmlElement(xml: String, fromPos: I64, limit: I64) -> ?XmlElementSpan {
 					scan = cEnd + 3
 					continue
 				}
-				let g = FindByteFrom(xml, b'>', nextLt + 2, limit)
-				if g < 0 {
-					return .None
+				if nextLt + 9 <= limit && xml[nextLt..nextLt + 9] == "<![CDATA[" {
+					let cdEnd = FindSubstringFrom(xml, "]]>", nextLt + 9)
+					if cdEnd < 0 || cdEnd + 3 > limit {
+						return .None
+					}
+					scan = cdEnd + 3
+					continue
 				}
-				scan = g + 1
-				continue
+				return .None
 			}
 			if c1 == b'?' {
 				let pEnd = FindSubstringFrom(xml, "?>", nextLt + 2)
@@ -532,13 +910,16 @@ fun NextXmlElement(xml: String, fromPos: I64, limit: I64) -> ?XmlElementSpan {
 			for openNameEnd < limit && !IsXmlNameDelimiter(xml.ByteAt(openNameEnd)) {
 				openNameEnd += 1
 			}
-			let openGt = FindByteFrom(xml, b'>', openNameEnd, limit)
+			let openGt = FindTagCloseGt(xml, openNameEnd, limit)
 			if openGt < 0 {
 				return .None
 			}
 			let selfClosing = openGt > openNameEnd && xml.ByteAt(openGt - 1) == b'/'
 			if !selfClosing && openNameEnd - (nextLt + 1) == name.Len() && xml[nextLt + 1..openNameEnd] == name {
 				depth += 1
+				if depth > MAX_XML_DEPTH {
+					return .None
+				}
 			}
 			scan = openGt + 1
 		}

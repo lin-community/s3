@@ -23,18 +23,22 @@ fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: Stri
 	} else {
 		req.service
 	}
+	try ValidateSigV4ScopeToken("region", req.region)
+	try ValidateSigV4ScopeToken("service", service)
+	try ValidateAccessKey(req.accessKey)
+	try ValidateSessionToken(req.sessionToken)
 	let dateStamp = req.amzDate[0..8]
 	let payloadHash = if req.payloadHash == "" {
 		EMPTY_SHA256_HEX
 	} else {
 		req.payloadHash
 	}
-	let method = AsciiToUpper(TrimSpaces(req.method))
-	if method == "" {
-		return .Err(S3Error.New(.InvalidInput, "HTTP method cannot be empty"))
-	}
+	try ValidatePayloadHash(payloadHash)
+	let method = try ValidateHttpMethod(req.method)
+	try ValidateRequestHeaders(req.headers)
 
 	// Copy caller headers and normalize required x-amz-* headers without duplicating case variants.
+	// Never sign an incoming Authorization header when generating a fresh signature.
 	let hdrs: Map[String, String] = [:]
 	var hasAmzDate = false
 	var hasContentSha = false
@@ -44,6 +48,10 @@ fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: Stri
 	for i < keys.Len() {
 		let k = keys[i]
 		let lk = AsciiToLower(TrimSpaces(k))
+		if lk == "authorization" {
+			i += 1
+			continue
+		}
 		if lk == "x-amz-date" {
 			hasAmzDate = true
 		}
@@ -117,6 +125,14 @@ fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: Stri
 /// Automatically ensures `x-amz-date`, `x-amz-content-sha256`, and (if non-empty) `x-amz-security-token`
 /// are present in the signed headers unless already provided.
 pub fun SignRequest(req: SigV4Request) -> SigV4Result ! S3Error {
+	var pi: I64 = 0
+	for pi < req.path.Len() {
+		let b = req.path.ByteAt(pi)
+		if b == b'\r' || b == b'\n' || b == 0 as U8 {
+			return .Err(S3Error.New(.InvalidInput, "invalid request path: CRLF/NUL rejected"))
+		}
+		pi += 1
+	}
 	SignRequestPrecomputed(req, CanonicalUri(req.path), CanonicalQueryString(req.query))
 }
 
@@ -184,6 +200,7 @@ pub fun ValidateBucketName(bucket: String) -> Unit ! S3Error {
 		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: must start and end with a lowercase letter or digit"))
 	}
 	var prevDot = false
+	var prevHyphen = false
 	var i: I64 = 0
 	for i < n {
 		let b = bucket.ByteAt(i)
@@ -196,7 +213,11 @@ pub fun ValidateBucketName(bucket: String) -> Unit ! S3Error {
 		if b == b'.' && prevDot {
 			return .Err(S3Error.New(.InvalidInput, "invalid bucket name: adjacent dots are not allowed"))
 		}
+		if (b == b'.' && prevHyphen) || (b == b'-' && prevDot) {
+			return .Err(S3Error.New(.InvalidInput, "invalid bucket name: dot and hyphen must not be adjacent"))
+		}
 		prevDot = b == b'.'
+		prevHyphen = b == b'-'
 		i += 1
 	}
 	if IsBucketIpv4Form(bucket) {
