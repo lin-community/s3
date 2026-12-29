@@ -29,7 +29,7 @@ Pure-Lin S3-compatible object storage client with built-in AWS Signature Version
 
 ```toml
 [dependencies]
-"lin-community/s3" = "0.3.1"
+"lin-community/s3" = "0.3.3"
 ```
 
 ```bash
@@ -101,6 +101,23 @@ pub fun PutImmutable(client: s3.S3Client) -> s3.PutObjectOutput ! s3.S3Error {
 - **Timeouts**: Configure socket and TLS read/write timeouts per client with `S3Client.WithTimeoutMs(timeoutMs)` (default 15000 ms).
 - **Bounded responses**: Both HTTP and HTTPS transports enforce a 64 KiB response header limit and a 64 MiB response body limit with bounded reads; oversized, malformed, or truncated responses return a structured `S3Error`.
 - **Structured errors**: All fallible public APIs return `T ! S3Error` carrying `kind: S3ErrorKind` (`InvalidInput`, `InvalidConfig`, `Protocol`, `Parse`, `LimitExceeded`, `Timeout`, `Io`, `Tls`, `Service`, `Internal`), `message`, and (for S3 HTTP/XML `<Error>` responses) `statusCode`, `code`, `resource`, `requestId`, and `hostId`. Both `S3ErrorKind` and `S3Error` implement `Eq` and `ToString`.
+
+## Performance
+
+Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `lin bench . --samples 5 --time 200ms`):
+
+| Benchmark | `0.3.2` Baseline | `0.3.3` Optimized | Speedup | Allocs / op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchS3PlainRequestWireHeadBuild` | `3.7 us` | `1.1 us` | **3.36x** | `16 -> 3` |
+| `BenchS3ListObjectsV2Xml200` | `637.2 us` (`64.0 MB/s`) | `196.4 us` (`207.6 MB/s`) | **3.24x** | `611 -> 200` |
+| `BenchParseListObjectsV2Xml` | `58.6 us` (`59.9 MB/s`) | `18.4 us` (`190.6 MB/s`) | **3.18x** | `48 -> 24` |
+| `BenchS3UriEncodeAndQueryCanonical` | `3.4 us` | `1.4 us` | **2.43x** | `16 -> 8` |
+| `BenchS3SigV4Sign` | `14.6 us` | `7.7 us` | **1.90x** | `55 -> 20` |
+| `BenchValidateBucketName` | `73.8 ns` | `40.9 ns` | **1.80x** | `0 -> 0` |
+| `BenchSignRequestV4` | `12.8 us` | `7.2 us` | **1.78x** | `52 -> 19` |
+| `BenchS3PresignGetUrl` | `11.7 us` | `7.0 us` | **1.67x** | `52 -> 18` |
+| `BenchS3LargeObjectChunkedDecode1MB` | `79.1 us` (`12.35 GB/s`) | `48.0 us` (`20.33 GB/s`) | **1.65x** | `23 -> 2` |
+| `BenchS3ResolveTargetAndCanonicalUri` | `1.8 us` | `1.1 us` | **1.64x** | `13 -> 5` |
 
 ## Known Limitations
 

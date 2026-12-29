@@ -1,5 +1,3 @@
-import std.strings
-
 fun FindRootXmlElement(xml: String, rootTag: String) -> ?XmlElementSpan {
 	var pos: I64 = 0
 	let n = xml.Len()
@@ -17,49 +15,147 @@ fun FindRootXmlElement(xml: String, rootTag: String) -> ?XmlElementSpan {
 	.None
 }
 
-fun ParseContentsElement(xml: String, start: I64, end: I64) -> ObjectInfo {
-	var key = ""
-	var lastModified = ""
-	var etag = ""
-	var size: I64 = 0
-	var storageClass = ""
-	var pos = start
-	for pos < end {
-		match NextXmlElement(xml, pos, end) {
-			.Some(el) => {
-				let val = ExtractXmlElementText(xml, el.innerStart, el.innerEnd)
-				if el.name == "Key" {
-					key = val
-				} else if el.name == "LastModified" {
-					lastModified = val
-				} else if el.name == "ETag" {
-					etag = val
-				} else if el.name == "Size" {
-					size = ParseI64Strict(val) ?? 0
-				} else if el.name == "StorageClass" {
-					storageClass = val
-				}
-				pos = el.nextPos
-			}
-			.None => break
+// Match depth-2 tag name under <ListBucketResult>:
+// 0=other, 1=Name, 2=Prefix, 3=Delimiter, 4=KeyCount, 5=MaxKeys,
+// 6=IsTruncated, 7=ContinuationToken, 8=NextContinuationToken,
+// 9=Contents, 10=CommonPrefixes
+@NoGC
+fun MatchListBucketChildTag(bs: Slice[U8], s: I64, e: I64) -> I64 {
+	let n = e - s
+	if n == 4 {
+		if SliceEqBytes(bs, s, e, b"Name") {
+			return 1
+		}
+		return 0
+	}
+	if n == 6 {
+		if SliceEqBytes(bs, s, e, b"Prefix") {
+			return 2
+		}
+		return 0
+	}
+	if n == 7 {
+		if SliceEqBytes(bs, s, e, b"MaxKeys") {
+			return 5
+		}
+		return 0
+	}
+	if n == 8 {
+		if SliceEqBytes(bs, s, e, b"Contents") {
+			return 9
+		}
+		if SliceEqBytes(bs, s, e, b"KeyCount") {
+			return 4
+		}
+		return 0
+	}
+	if n == 9 {
+		if SliceEqBytes(bs, s, e, b"Delimiter") {
+			return 3
+		}
+		return 0
+	}
+	if n == 11 {
+		if SliceEqBytes(bs, s, e, b"IsTruncated") {
+			return 6
+		}
+		return 0
+	}
+	if n == 14 {
+		if SliceEqBytes(bs, s, e, b"CommonPrefixes") {
+			return 10
+		}
+		return 0
+	}
+	if n == 17 {
+		if SliceEqBytes(bs, s, e, b"ContinuationToken") {
+			return 7
+		}
+		return 0
+	}
+	if n == 21 {
+		if SliceEqBytes(bs, s, e, b"NextContinuationToken") {
+			return 8
 		}
 	}
-	ObjectInfo{
-		key: key
-		lastModified: lastModified
-		etag: etag
-		size: size
-		storageClass: storageClass
-	}
+	0
 }
 
-/// Parses an S3 `ListObjectsV2` XML response body (`<ListBucketResult>`) in a single O(n) pass.
-pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! S3Error {
-	try ValidateXmlDocument(xml)
-	let root = match FindRootXmlElement(xml, "ListBucketResult") {
-		.Some(r) => r
-		.None => return .Err(S3Error.New(.Parse, "missing <ListBucketResult> element in XML response"))
+// Match depth-3 tag name under <Contents>:
+// 0=other, 11=Key, 12=LastModified, 13=ETag, 14=Size, 15=StorageClass
+@NoGC
+fun MatchContentsChildTag(bs: Slice[U8], s: I64, e: I64) -> I64 {
+	let n = e - s
+	if n == 3 {
+		if bs[s] == b'K' && bs[s + 1] == b'e' && bs[s + 2] == b'y' {
+			return 11
+		}
+		return 0
 	}
+	if n == 4 {
+		if bs[s] == b'E' && bs[s + 1] == b'T' && bs[s + 2] == b'a' && bs[s + 3] == b'g' {
+			return 13
+		}
+		if bs[s] == b'S' && bs[s + 1] == b'i' && bs[s + 2] == b'z' && bs[s + 3] == b'e' {
+			return 14
+		}
+		return 0
+	}
+	if n == 12 {
+		if bs[s] == b'L' && SliceEqBytes(bs, s, e, b"LastModified") {
+			return 12
+		}
+		if bs[s] == b'S' && SliceEqBytes(bs, s, e, b"StorageClass") {
+			return 15
+		}
+	}
+	0
+}
+
+// Match depth-2 tag name under <Error>:
+// 0=other, 1=Code, 2=Message, 3=Resource, 4=RequestId, 5=HostId
+@NoGC
+fun MatchErrorChildTag(bs: Slice[U8], s: I64, e: I64) -> I64 {
+	let n = e - s
+	if n == 4 && SliceEqBytes(bs, s, e, b"Code") {
+		return 1
+	}
+	if n == 6 && SliceEqBytes(bs, s, e, b"HostId") {
+		return 5
+	}
+	if n == 7 && SliceEqBytes(bs, s, e, b"Message") {
+		return 2
+	}
+	if n == 8 && SliceEqBytes(bs, s, e, b"Resource") {
+		return 3
+	}
+	if n == 9 && SliceEqBytes(bs, s, e, b"RequestId") {
+		return 4
+	}
+	0
+}
+
+/// Parses an S3 `ListObjectsV2` XML response body (`<ListBucketResult>`) in a single
+/// validating O(n) pass with full XXE/DTD/depth/well-formedness enforcement.
+pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! S3Error {
+	let bs = xml.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return .Err(S3Error.New(.Parse, "empty XML document"))
+	}
+	if n > MAX_XML_BYTES {
+		return .Err(S3Error.New(.LimitExceeded, "XML document exceeds 16 MiB limit"))
+	}
+	var pos: I64 = 0
+	if n >= 3 && bs[0] == 0xEF as U8 && bs[1] == 0xBB as U8 && bs[2] == 0xBF as U8 {
+		pos = 3
+	}
+
+	var tagStarts = Array[I64, 64].Zero()
+	var tagEnds = Array[I64, 64].Zero()
+	var depth: I64 = 0
+	var rootCount: I64 = 0
+	var rootIsListBucket = false
 
 	var name = ""
 	var prefix = ""
@@ -69,56 +165,354 @@ pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! S3Error {
 	var isTruncated = false
 	var continuationToken = ""
 	var nextContinuationToken = ""
-	let contents: List[ObjectInfo] = []
+	var contents: List[ObjectInfo] = []
 	let commonPrefixes: List[String] = []
 
-	var pos = root.innerStart
-	let end = root.innerEnd
-	for pos < end {
-		match NextXmlElement(xml, pos, end) {
-			.Some(el) => {
-				if el.name == "Contents" {
-					contents.Push(ParseContentsElement(xml, el.innerStart, el.innerEnd))
-				} else if el.name == "CommonPrefixes" {
-					var cpPos = el.innerStart
-					for cpPos < el.innerEnd {
-						match NextXmlElement(xml, cpPos, el.innerEnd) {
-							.Some(child) => {
-								if child.name == "Prefix" {
-									let p = ExtractXmlElementText(xml, child.innerStart, child.innerEnd)
-									if p != "" {
-										commonPrefixes.Push(p)
-									}
-								}
-								cpPos = child.nextPos
-							}
-							.None => break
+	var inContents = false
+	var inCommonPrefixes = false
+	var cKey = ""
+	var cLastModified = ""
+	var cEtag = ""
+	var cSize: I64 = 0
+	var cStorageClass = ""
+
+	var captureField: I64 = 0
+	var captureDepth: I64 = 0
+	var captureStart: I64 = 0
+	var captureHasMarkup = false
+	var captureHasAmp = false
+
+	for pos < n {
+		let b = bs[pos]
+		if b == 0 as U8 {
+			return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+		}
+		if b != b'<' {
+			if depth == 0 {
+				if !IsAsciiSpace(b) {
+					return .Err(S3Error.New(.Parse, "unexpected text outside XML root element"))
+				}
+				pos += 1
+				continue
+			}
+			if b == b'&' {
+				let next = ValidateXmlEntitySlice(bs, pos, n)
+				if next < 0 {
+					return .Err(XmlEntityError(next))
+				}
+				if captureField != 0 {
+					captureHasAmp = true
+				}
+				pos = next
+				continue
+			}
+			pos = ScanXmlTextFast(bs, pos + 1, n)
+			continue
+		}
+
+		// Starts with '<'
+		if pos + 1 >= n {
+			return .Err(S3Error.New(.Parse, "unclosed '<' in XML"))
+		}
+		let nextCh = bs[pos + 1]
+		if nextCh == b'?' {
+			let piEnd = FindPiEndNoNul(bs, pos + 2, n)
+			if piEnd == -2 {
+				return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+			}
+			if piEnd < 0 {
+				return .Err(S3Error.New(.Parse, "unclosed XML processing instruction"))
+			}
+			if captureField != 0 {
+				captureHasMarkup = true
+			}
+			pos = piEnd + 2
+			continue
+		}
+		if nextCh == b'!' {
+			if IsCommentStart(bs, pos, n) {
+				let cEnd = FindCommentEndNoNul(bs, pos + 4, n)
+				if cEnd == -2 {
+					return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+				}
+				if cEnd < 0 {
+					return .Err(S3Error.New(.Parse, "unclosed XML comment"))
+				}
+				if captureField != 0 {
+					captureHasMarkup = true
+				}
+				pos = cEnd + 3
+				continue
+			}
+			if IsCdataStart(bs, pos, n) {
+				if depth == 0 {
+					return .Err(S3Error.New(.Parse, "CDATA section outside XML root element"))
+				}
+				let cdEnd = FindCdataEndNoNul(bs, pos + 9, n)
+				if cdEnd == -2 {
+					return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+				}
+				if cdEnd < 0 {
+					return .Err(S3Error.New(.Parse, "unclosed XML CDATA section"))
+				}
+				if captureField != 0 {
+					captureHasMarkup = true
+				}
+				pos = cdEnd + 3
+				continue
+			}
+			return .Err(S3Error.New(.Parse, "XML DTD/DOCTYPE/ENTITY declarations are forbidden"))
+		}
+		if nextCh == b'/' {
+			let ct = ScanXmlCloseTag(bs, pos + 2, n)
+			let closeEnd = ct.0
+			let ws = ct.1
+			if closeEnd == -2 {
+				return .Err(S3Error.New(.Parse, "empty XML closing tag"))
+			}
+			if closeEnd < 0 {
+				return .Err(S3Error.New(.Parse, "malformed XML closing tag"))
+			}
+			if depth == 0 {
+				return .Err(S3Error.New(.Parse, "unexpected XML closing tag </" + xml[pos + 2..closeEnd] + ">"))
+			}
+			let curDepth = depth
+			depth -= 1
+			if !SliceEqRange(bs, tagStarts[depth], tagEnds[depth], pos + 2, closeEnd) {
+				return .Err(S3Error.New(.Parse, "mismatched XML closing tag: expected </" +
+					xml[tagStarts[depth]..tagEnds[depth]] + ">, got </" + xml[pos + 2..closeEnd] +
+					">"))
+			}
+
+			if captureField != 0 && curDepth == captureDepth {
+				let cf = captureField
+				captureField = 0
+				if !captureHasMarkup && !captureHasAmp && (cf == 4 || cf == 5 || cf == 14) {
+					let iv = ParseI64StrictSlice(bs, captureStart, pos) ?? 0
+					if cf == 14 {
+						cSize = iv
+					} else if cf == 4 {
+						keyCount = iv
+						if contents.Len() == 0 && iv > 0 && iv <= 10000 {
+							contents = List[ObjectInfo].WithCapacity(iv)
 						}
+					} else {
+						maxKeys = iv
 					}
+				} else if !captureHasMarkup && !captureHasAmp && cf == 6 {
+					isTruncated = IsTrimmedAsciiTrue(bs, captureStart, pos)
 				} else {
-					let val = ExtractXmlElementText(xml, el.innerStart, el.innerEnd)
-					if el.name == "Name" {
+					let val = if captureHasMarkup {
+						ExtractXmlElementText(xml, captureStart, pos)
+					} else if captureHasAmp {
+						XmlUnescapeRange(xml, captureStart, pos)
+					} else {
+						xml[captureStart..pos]
+					}
+					if cf == 11 {
+						cKey = val
+					} else if cf == 12 {
+						cLastModified = val
+					} else if cf == 13 {
+						cEtag = val
+					} else if cf == 14 {
+						cSize = ParseI64Strict(val) ?? 0
+					} else if cf == 15 {
+						cStorageClass = val
+					} else if cf == 21 {
+						if val != "" {
+							commonPrefixes.Push(val)
+						}
+					} else if cf == 1 {
 						name = val
-					} else if el.name == "Prefix" {
+					} else if cf == 2 {
 						prefix = val
-					} else if el.name == "Delimiter" {
+					} else if cf == 3 {
 						delimiter = val
-					} else if el.name == "KeyCount" {
+					} else if cf == 4 {
 						keyCount = ParseI64Strict(val) ?? 0
-					} else if el.name == "MaxKeys" {
+						if contents.Len() == 0 && keyCount > 0 && keyCount <= 10000 {
+							contents = List[ObjectInfo].WithCapacity(keyCount)
+						}
+					} else if cf == 5 {
 						maxKeys = ParseI64Strict(val) ?? 0
-					} else if el.name == "IsTruncated" {
+					} else if cf == 6 {
 						isTruncated = AsciiToLower(TrimSpaces(val)) == "true"
-					} else if el.name == "ContinuationToken" {
+					} else if cf == 7 {
 						continuationToken = val
-					} else if el.name == "NextContinuationToken" {
+					} else if cf == 8 {
 						nextContinuationToken = val
 					}
 				}
-				pos = el.nextPos
+			} else if curDepth == 2 {
+				if inContents {
+					contents.Push(ObjectInfo{
+						key: cKey
+						lastModified: cLastModified
+						etag: cEtag
+						size: cSize
+						storageClass: cStorageClass
+					})
+					inContents = false
+					cKey = ""
+					cLastModified = ""
+					cEtag = ""
+					cSize = 0
+					cStorageClass = ""
+				} else if inCommonPrefixes {
+					inCommonPrefixes = false
+				}
 			}
-			.None => break
+
+			pos = ws + 1
+			continue
 		}
+
+		// Opening or self-closing tag
+		if depth == 0 {
+			rootCount += 1
+			if rootCount > 1 {
+				return .Err(S3Error.New(.Parse, "multiple root elements in XML"))
+			}
+		}
+		let ot = ScanXmlOpenTag(bs, pos + 1, n)
+		let nameEnd = ot.0
+		let gt = ot.1
+		if nameEnd == -1 {
+			return .Err(S3Error.New(.Parse, "malformed XML element name"))
+		}
+		if nameEnd == -2 {
+			return .Err(S3Error.New(.Parse, "empty XML tag name"))
+		}
+		if gt < 0 {
+			if gt == -2 {
+				return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+			}
+			if gt == -3 {
+				return .Err(S3Error.New(.Parse, "unexpected '<' inside XML tag"))
+			}
+			if gt <= -4 {
+				return .Err(XmlEntityError(gt))
+			}
+			return .Err(S3Error.New(.Parse, "unclosed XML opening tag <" + xml[pos + 1..nameEnd] + ">"))
+		}
+		let selfClosing = gt > nameEnd && bs[gt - 1] == b'/'
+		let nameStart = pos + 1
+
+		if captureField != 0 {
+			captureHasMarkup = true
+		}
+
+		if depth == 0 {
+			if SliceEqBytes(bs, nameStart, nameEnd, b"ListBucketResult") {
+				rootIsListBucket = true
+			}
+		} else if rootIsListBucket {
+			if depth == 1 {
+				let tagId = MatchListBucketChildTag(bs, nameStart, nameEnd)
+				if tagId == 9 {
+					if selfClosing {
+						contents.Push(ObjectInfo{
+							key: ""
+							lastModified: ""
+							etag: ""
+							size: 0
+							storageClass: ""
+						})
+					} else {
+						inContents = true
+						cKey = ""
+						cLastModified = ""
+						cEtag = ""
+						cSize = 0
+						cStorageClass = ""
+					}
+				} else if tagId == 10 {
+					if !selfClosing {
+						inCommonPrefixes = true
+					}
+				} else if tagId >= 1 && tagId <= 8 {
+					if selfClosing {
+						if tagId == 1 {
+							name = ""
+						} else if tagId == 2 {
+							prefix = ""
+						} else if tagId == 3 {
+							delimiter = ""
+						} else if tagId == 4 {
+							keyCount = 0
+						} else if tagId == 5 {
+							maxKeys = 0
+						} else if tagId == 6 {
+							isTruncated = false
+						} else if tagId == 7 {
+							continuationToken = ""
+						} else if tagId == 8 {
+							nextContinuationToken = ""
+						}
+					} else {
+						captureField = tagId
+						captureDepth = 2
+						captureStart = gt + 1
+						captureHasMarkup = false
+						captureHasAmp = false
+					}
+				}
+			} else if depth == 2 {
+				if inContents {
+					let cid = MatchContentsChildTag(bs, nameStart, nameEnd)
+					if cid != 0 {
+						if selfClosing {
+							if cid == 11 {
+								cKey = ""
+							} else if cid == 12 {
+								cLastModified = ""
+							} else if cid == 13 {
+								cEtag = ""
+							} else if cid == 14 {
+								cSize = 0
+							} else if cid == 15 {
+								cStorageClass = ""
+							}
+						} else {
+							captureField = cid
+							captureDepth = 3
+							captureStart = gt + 1
+							captureHasMarkup = false
+							captureHasAmp = false
+						}
+					}
+				} else if inCommonPrefixes {
+					if !selfClosing && SliceEqBytes(bs, nameStart, nameEnd, b"Prefix") {
+						captureField = 21
+						captureDepth = 3
+						captureStart = gt + 1
+						captureHasMarkup = false
+						captureHasAmp = false
+					}
+				}
+			}
+		}
+
+		if !selfClosing {
+			if depth >= MAX_XML_DEPTH {
+				return .Err(S3Error.New(.LimitExceeded, "XML nesting depth exceeds maximum limit"))
+			}
+			tagStarts[depth] = nameStart
+			tagEnds[depth] = nameEnd
+			depth += 1
+		}
+		pos = gt + 1
+	}
+
+	if depth != 0 {
+		return .Err(S3Error.New(.Parse, "unclosed XML element <" + xml[tagStarts[depth - 1]..tagEnds[depth - 1]] + ">"))
+	}
+	if rootCount == 0 {
+		return .Err(S3Error.New(.Parse, "missing root element in XML"))
+	}
+	if !rootIsListBucket {
+		return .Err(S3Error.New(.Parse, "missing <ListBucketResult> element in XML response"))
 	}
 
 	.Ok(ListObjectsResult{
@@ -135,40 +529,251 @@ pub fun ParseListObjectsV2Xml(xml: String) -> ListObjectsResult ! S3Error {
 	})
 }
 
-/// Parses an S3 XML `<Error>` response body in a single O(n) pass.
+/// Parses an S3 XML `<Error>` response body in a single validating O(n) pass.
 pub fun ParseErrorXml(xml: String, statusCode: I64) -> S3Error ! S3Error {
-	try ValidateXmlDocument(xml)
-	let root = match FindRootXmlElement(xml, "Error") {
-		.Some(r) => r
-		.None => return .Err(S3Error.New(.Parse, "missing <Error> element in XML response"))
+	let bs = xml.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return .Err(S3Error.New(.Parse, "empty XML document"))
 	}
+	if n > MAX_XML_BYTES {
+		return .Err(S3Error.New(.LimitExceeded, "XML document exceeds 16 MiB limit"))
+	}
+	var pos: I64 = 0
+	if n >= 3 && bs[0] == 0xEF as U8 && bs[1] == 0xBB as U8 && bs[2] == 0xBF as U8 {
+		pos = 3
+	}
+
+	var tagStarts = Array[I64, 64].Zero()
+	var tagEnds = Array[I64, 64].Zero()
+	var depth: I64 = 0
+	var rootCount: I64 = 0
+	var rootIsError = false
+
 	var code = ""
 	var message = ""
 	var resource = ""
 	var requestId = ""
 	var hostId = ""
-	var pos = root.innerStart
-	let end = root.innerEnd
-	for pos < end {
-		match NextXmlElement(xml, pos, end) {
-			.Some(el) => {
-				let val = ExtractXmlElementText(xml, el.innerStart, el.innerEnd)
-				if el.name == "Code" {
+
+	var captureField: I64 = 0
+	var captureStart: I64 = 0
+	var captureHasMarkup = false
+	var captureHasAmp = false
+
+	for pos < n {
+		let b = bs[pos]
+		if b == 0 as U8 {
+			return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+		}
+		if b != b'<' {
+			if depth == 0 {
+				if !IsAsciiSpace(b) {
+					return .Err(S3Error.New(.Parse, "unexpected text outside XML root element"))
+				}
+				pos += 1
+				continue
+			}
+			if b == b'&' {
+				let next = ValidateXmlEntitySlice(bs, pos, n)
+				if next < 0 {
+					return .Err(XmlEntityError(next))
+				}
+				if captureField != 0 {
+					captureHasAmp = true
+				}
+				pos = next
+				continue
+			}
+			pos = ScanXmlTextFast(bs, pos + 1, n)
+			continue
+		}
+
+		if pos + 1 >= n {
+			return .Err(S3Error.New(.Parse, "unclosed '<' in XML"))
+		}
+		let nextCh = bs[pos + 1]
+		if nextCh == b'?' {
+			let piEnd = FindPiEndNoNul(bs, pos + 2, n)
+			if piEnd == -2 {
+				return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+			}
+			if piEnd < 0 {
+				return .Err(S3Error.New(.Parse, "unclosed XML processing instruction"))
+			}
+			if captureField != 0 {
+				captureHasMarkup = true
+			}
+			pos = piEnd + 2
+			continue
+		}
+		if nextCh == b'!' {
+			if IsCommentStart(bs, pos, n) {
+				let cEnd = FindCommentEndNoNul(bs, pos + 4, n)
+				if cEnd == -2 {
+					return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+				}
+				if cEnd < 0 {
+					return .Err(S3Error.New(.Parse, "unclosed XML comment"))
+				}
+				if captureField != 0 {
+					captureHasMarkup = true
+				}
+				pos = cEnd + 3
+				continue
+			}
+			if IsCdataStart(bs, pos, n) {
+				if depth == 0 {
+					return .Err(S3Error.New(.Parse, "CDATA section outside XML root element"))
+				}
+				let cdEnd = FindCdataEndNoNul(bs, pos + 9, n)
+				if cdEnd == -2 {
+					return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+				}
+				if cdEnd < 0 {
+					return .Err(S3Error.New(.Parse, "unclosed XML CDATA section"))
+				}
+				if captureField != 0 {
+					captureHasMarkup = true
+				}
+				pos = cdEnd + 3
+				continue
+			}
+			return .Err(S3Error.New(.Parse, "XML DTD/DOCTYPE/ENTITY declarations are forbidden"))
+		}
+		if nextCh == b'/' {
+			let ct = ScanXmlCloseTag(bs, pos + 2, n)
+			let closeEnd = ct.0
+			let ws = ct.1
+			if closeEnd == -2 {
+				return .Err(S3Error.New(.Parse, "empty XML closing tag"))
+			}
+			if closeEnd < 0 {
+				return .Err(S3Error.New(.Parse, "malformed XML closing tag"))
+			}
+			if depth == 0 {
+				return .Err(S3Error.New(.Parse, "unexpected XML closing tag </" + xml[pos + 2..closeEnd] + ">"))
+			}
+			let curDepth = depth
+			depth -= 1
+			if !SliceEqRange(bs, tagStarts[depth], tagEnds[depth], pos + 2, closeEnd) {
+				return .Err(S3Error.New(.Parse, "mismatched XML closing tag: expected </" +
+					xml[tagStarts[depth]..tagEnds[depth]] + ">, got </" + xml[pos + 2..closeEnd] +
+					">"))
+			}
+
+			if captureField != 0 && curDepth == 2 {
+				let cf = captureField
+				captureField = 0
+				let val = if captureHasMarkup {
+					ExtractXmlElementText(xml, captureStart, pos)
+				} else if captureHasAmp {
+					XmlUnescapeRange(xml, captureStart, pos)
+				} else {
+					xml[captureStart..pos]
+				}
+				if cf == 1 {
 					code = val
-				} else if el.name == "Message" {
+				} else if cf == 2 {
 					message = val
-				} else if el.name == "Resource" {
+				} else if cf == 3 {
 					resource = val
-				} else if el.name == "RequestId" {
+				} else if cf == 4 {
 					requestId = val
-				} else if el.name == "HostId" {
+				} else if cf == 5 {
 					hostId = val
 				}
-				pos = el.nextPos
 			}
-			.None => break
+			pos = ws + 1
+			continue
 		}
+
+		if depth == 0 {
+			rootCount += 1
+			if rootCount > 1 {
+				return .Err(S3Error.New(.Parse, "multiple root elements in XML"))
+			}
+		}
+		var nameEnd = pos + 1
+		for nameEnd < n && !IsXmlNameDelimiter(bs[nameEnd]) {
+			let nb = bs[nameEnd]
+			if nb == 0 as U8 || nb == b'<' || nb == b'=' || nb == b'"' || nb == b'\'' {
+				return .Err(S3Error.New(.Parse, "malformed XML element name"))
+			}
+			nameEnd += 1
+		}
+		if nameEnd == pos + 1 {
+			return .Err(S3Error.New(.Parse, "empty XML tag name"))
+		}
+		let gt = ScanOpenTagAttrs(bs, nameEnd, n)
+		if gt < 0 {
+			if gt == -2 {
+				return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+			}
+			if gt == -3 {
+				return .Err(S3Error.New(.Parse, "unexpected '<' inside XML tag"))
+			}
+			if gt <= -4 {
+				return .Err(XmlEntityError(gt))
+			}
+			return .Err(S3Error.New(.Parse, "unclosed XML opening tag <" + xml[pos + 1..nameEnd] + ">"))
+		}
+		let selfClosing = gt > nameEnd && bs[gt - 1] == b'/'
+		let nameStart = pos + 1
+
+		if captureField != 0 {
+			captureHasMarkup = true
+		}
+
+		if depth == 0 {
+			if SliceEqBytes(bs, nameStart, nameEnd, b"Error") {
+				rootIsError = true
+			}
+		} else if rootIsError && depth == 1 {
+			let eid = MatchErrorChildTag(bs, nameStart, nameEnd)
+			if eid != 0 {
+				if selfClosing {
+					if eid == 1 {
+						code = ""
+					} else if eid == 2 {
+						message = ""
+					} else if eid == 3 {
+						resource = ""
+					} else if eid == 4 {
+						requestId = ""
+					} else if eid == 5 {
+						hostId = ""
+					}
+				} else {
+					captureField = eid
+					captureStart = gt + 1
+					captureHasMarkup = false
+					captureHasAmp = false
+				}
+			}
+		}
+
+		if !selfClosing {
+			if depth >= MAX_XML_DEPTH {
+				return .Err(S3Error.New(.LimitExceeded, "XML nesting depth exceeds maximum limit"))
+			}
+			tagStarts[depth] = nameStart
+			tagEnds[depth] = nameEnd
+			depth += 1
+		}
+		pos = gt + 1
 	}
+
+	if depth != 0 {
+		return .Err(S3Error.New(.Parse, "unclosed XML element <" + xml[tagStarts[depth - 1]..tagEnds[depth - 1]] + ">"))
+	}
+	if rootCount == 0 {
+		return .Err(S3Error.New(.Parse, "missing root element in XML"))
+	}
+	if !rootIsError {
+		return .Err(S3Error.New(.Parse, "missing <Error> element in XML response"))
+	}
+
 	.Ok(S3Error{
 		kind: .Service
 		statusCode: statusCode

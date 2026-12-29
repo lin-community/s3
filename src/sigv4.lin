@@ -1,19 +1,76 @@
 import std.crypto
 
-import std.encoding
+@NoGC
+fun WriteSliceToArr256(var dst: Array[U8, 256], pos: I64, src: Slice[U8]) -> I64 {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		dst[pos + i] = src[i]
+		i += 1
+	}
+	pos + n
+}
 
-import std.hash
+@NoGC
+fun FormatStringToSignArr256(
+	amzDate: Slice[U8],
+	credScope: Slice[U8],
+	hexHash: Array[U8, 64],
+	var out: Array[U8, 256],
+) -> I64 {
+	var p = WriteSliceToArr256(var out, 0, b"AWS4-HMAC-SHA256\n")
+	p = WriteSliceToArr256(var out, p, amzDate)
+	out[p] = b'\n'
+	p += 1
+	p = WriteSliceToArr256(var out, p, credScope)
+	out[p] = b'\n'
+	p += 1
+	p = WriteSliceToArr256(var out, p, hexHash.AsSlice())
+	p
+}
 
 fun BuildStringToSign(amzDate: String, credentialScope: String, canonicalRequest: String) -> String {
-	let stsSb = StringBuilder.New()
+	let digest = crypto.Sha256(canonicalRequest.Bytes())
+	let hexArr = FormatHexLower32(digest)
+	let totalLen = SIGV4_ALGORITHM.Len() + amzDate.Len() + credentialScope.Len() + 67
+	if totalLen <= 256 {
+		var tmp = Array[U8, 256].Zero()
+		let outLen = FormatStringToSignArr256(amzDate.Bytes(), credentialScope.Bytes(), hexArr, var tmp)
+		return String.FromBytes(tmp.AsSlice()[0..outLen])
+	}
+	let stsSb = StringBuilder.WithCapacity(totalLen + 1)
 	stsSb.Append(SIGV4_ALGORITHM)
 	stsSb.AppendByte(b'\n')
 	stsSb.Append(amzDate)
 	stsSb.AppendByte(b'\n')
 	stsSb.Append(credentialScope)
 	stsSb.AppendByte(b'\n')
-	stsSb.Append(Sha256Hex(canonicalRequest))
+	stsSb.AppendSlice(hexArr.AsSlice())
 	stsSb.Build()
+}
+
+fun FormatCredentialScope(dateStamp: String, region: String, service: String) -> String {
+	let total = dateStamp.Len() + 1 + region.Len() + 1 + service.Len() + 13
+	if total <= 256 {
+		var tmp = Array[U8, 256].Zero()
+		var p = WriteSliceToArr256(var tmp, 0, dateStamp.Bytes())
+		tmp[p] = b'/'
+		p += 1
+		p = WriteSliceToArr256(var tmp, p, region.Bytes())
+		tmp[p] = b'/'
+		p += 1
+		p = WriteSliceToArr256(var tmp, p, service.Bytes())
+		p = WriteSliceToArr256(var tmp, p, b"/aws4_request")
+		return String.FromBytes(tmp.AsSlice()[0..p])
+	}
+	let scopeSb = StringBuilder.WithCapacity(total)
+	scopeSb.Append(dateStamp)
+	scopeSb.AppendByte(b'/')
+	scopeSb.Append(region)
+	scopeSb.AppendByte(b'/')
+	scopeSb.Append(service)
+	scopeSb.Append("/aws4_request")
+	scopeSb.Build()
 }
 
 fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: String) -> SigV4Result ! S3Error {
@@ -35,75 +92,92 @@ fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: Stri
 	}
 	try ValidatePayloadHash(payloadHash)
 	let method = try ValidateHttpMethod(req.method)
-	try ValidateRequestHeaders(req.headers)
 
-	// Copy caller headers and normalize required x-amz-* headers without duplicating case variants.
+	// Validate, copy caller headers, and collect canonical entries in a single pass.
 	// Never sign an incoming Authorization header when generating a fresh signature.
 	let hdrs: Map[String, String] = [:]
+	let canonEntries = List[CanonHeaderEntry].WithCapacity(req.headers.Len() + 3)
 	var hasAmzDate = false
 	var hasContentSha = false
 	var hasSecToken = false
-	let keys = req.headers.Keys()
-	var i: I64 = 0
-	for i < keys.Len() {
-		let k = keys[i]
-		let lk = AsciiToLower(TrimSpaces(k))
-		if lk == "authorization" {
-			i += 1
+	for k, v in req.headers {
+		try ValidateRequestHeaderName(k)
+		try ValidateRequestHeaderValue(k, v)
+		let kb = k.Bytes()
+		if AsciiEqIgnoreCaseSlice(kb, b"authorization") {
 			continue
 		}
+		let lk = AsciiToLower(k)
 		if lk == "x-amz-date" {
 			hasAmzDate = true
-		}
-		if lk == "x-amz-content-sha256" {
+		} else if lk == "x-amz-content-sha256" {
 			hasContentSha = true
-		}
-		if lk == "x-amz-security-token" {
+		} else if lk == "x-amz-security-token" {
 			hasSecToken = true
 		}
-		hdrs.Set(k, req.headers.GetOr(k, ""))
-		i += 1
+		hdrs.Set(k, v)
+		canonEntries.Push(CanonHeaderEntry{ lowerKey: lk; rawKey: k; value: TrimAllHeaderValue(v) })
 	}
 	if !hasAmzDate {
 		hdrs.Set("X-Amz-Date", req.amzDate)
+		canonEntries.Push(CanonHeaderEntry{ lowerKey: "x-amz-date"; rawKey: "X-Amz-Date"; value: req.amzDate })
 	}
 	if !hasContentSha {
 		hdrs.Set("X-Amz-Content-Sha256", payloadHash)
+		canonEntries.Push(CanonHeaderEntry{
+			lowerKey: "x-amz-content-sha256"
+			rawKey: "X-Amz-Content-Sha256"
+			value: payloadHash
+		})
 	}
 	if req.sessionToken != "" && !hasSecToken {
 		hdrs.Set("X-Amz-Security-Token", req.sessionToken)
+		canonEntries.Push(CanonHeaderEntry{
+			lowerKey: "x-amz-security-token"
+			rawKey: "X-Amz-Security-Token"
+			value: TrimAllHeaderValue(req.sessionToken)
+		})
 	}
 
-	let hdrPair = BuildCanonicalHeaders(hdrs)
+	let hdrPair = BuildCanonicalHeadersFromEntries(canonEntries)
 	let canonHeaders = hdrPair.0
 	let signedHeaders = hdrPair.1
 
 	let canonicalRequest = BuildCanonicalRequest(method, canonUri, canonQuery, canonHeaders, signedHeaders, payloadHash)
-	let scopeSb = StringBuilder.WithCapacity(dateStamp.Len() + req.region.Len() + service.Len() + 16)
-	scopeSb.Append(dateStamp)
-	scopeSb.AppendByte(b'/')
-	scopeSb.Append(req.region)
-	scopeSb.AppendByte(b'/')
-	scopeSb.Append(service)
-	scopeSb.Append("/aws4_request")
-	let credentialScope = scopeSb.Build()
+	let credentialScope = FormatCredentialScope(dateStamp, req.region, service)
 	let stringToSign = BuildStringToSign(req.amzDate, credentialScope, canonicalRequest)
 
 	let signingKey = DeriveSigningKeyArray(req.secretKey, dateStamp, req.region, service)
 	let sigMac = crypto.HmacSha256(signingKey.AsSlice(), stringToSign.Bytes())
 	crypto.Zeroize(signingKey.AsSlice())
-	let signature = encoding.HexEncode(sigMac.AsSlice())
-	let authSb = StringBuilder.WithCapacity(64 + req.accessKey.Len() + credentialScope.Len() + signedHeaders.Len() + signature.Len())
-	authSb.Append(SIGV4_ALGORITHM)
-	authSb.Append(" Credential=")
-	authSb.Append(req.accessKey)
-	authSb.AppendByte(b'/')
-	authSb.Append(credentialScope)
-	authSb.Append(",SignedHeaders=")
-	authSb.Append(signedHeaders)
-	authSb.Append(",Signature=")
-	authSb.Append(signature)
-	let authHeader = authSb.Build()
+	let sigHex = FormatHexLower32(sigMac)
+	let signature = String.FromBytes(sigHex.AsSlice())
+	let authTotal = 16 + 12 + req.accessKey.Len() + 1 + credentialScope.Len() + 15 + signedHeaders.Len() + 11 + 64
+	let authHeader = if authTotal <= 256 {
+		var tmp = Array[U8, 256].Zero()
+		var p = WriteSliceToArr256(var tmp, 0, b"AWS4-HMAC-SHA256 Credential=")
+		p = WriteSliceToArr256(var tmp, p, req.accessKey.Bytes())
+		tmp[p] = b'/'
+		p += 1
+		p = WriteSliceToArr256(var tmp, p, credentialScope.Bytes())
+		p = WriteSliceToArr256(var tmp, p, b",SignedHeaders=")
+		p = WriteSliceToArr256(var tmp, p, signedHeaders.Bytes())
+		p = WriteSliceToArr256(var tmp, p, b",Signature=")
+		p = WriteSliceToArr256(var tmp, p, sigHex.AsSlice())
+		String.FromBytes(tmp.AsSlice()[0..p])
+	} else {
+		let authSb = StringBuilder.WithCapacity(authTotal)
+		authSb.Append(SIGV4_ALGORITHM)
+		authSb.Append(" Credential=")
+		authSb.Append(req.accessKey)
+		authSb.AppendByte(b'/')
+		authSb.Append(credentialScope)
+		authSb.Append(",SignedHeaders=")
+		authSb.Append(signedHeaders)
+		authSb.Append(",Signature=")
+		authSb.AppendSlice(sigHex.AsSlice())
+		authSb.Build()
+	}
 
 	hdrs.Set("Authorization", authHeader)
 
@@ -120,67 +194,105 @@ fun SignRequestPrecomputed(req: SigV4Request, canonUri: String, canonQuery: Stri
 	})
 }
 
+@NoGC
+fun HasCrLfOrNulSlice(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'\r' || b == b'\n' || b == 0 as U8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
 /// Signs an HTTP request using AWS Signature Version 4 (`Authorization` header mode).
 ///
 /// Automatically ensures `x-amz-date`, `x-amz-content-sha256`, and (if non-empty) `x-amz-security-token`
 /// are present in the signed headers unless already provided.
 pub fun SignRequest(req: SigV4Request) -> SigV4Result ! S3Error {
-	var pi: I64 = 0
-	for pi < req.path.Len() {
-		let b = req.path.ByteAt(pi)
-		if b == b'\r' || b == b'\n' || b == 0 as U8 {
-			return .Err(S3Error.New(.InvalidInput, "invalid request path: CRLF/NUL rejected"))
-		}
-		pi += 1
+	if HasCrLfOrNulSlice(req.path.Bytes()) {
+		return .Err(S3Error.New(.InvalidInput, "invalid request path: CRLF/NUL rejected"))
 	}
 	SignRequestPrecomputed(req, CanonicalUri(req.path), CanonicalQueryString(req.query))
 }
 
 // --- S3 Configuration & URL Routing ---
 
+@NoGC
 fun IsBucketLowerAlnum(b: U8) -> Bool {
-	if b >= b'a' && b <= b'z' {
-		return true
-	}
-	if b >= b'0' && b <= b'9' {
-		return true
-	}
-	false
+	(b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
 }
 
-fun IsBucketNameChar(b: U8) -> Bool {
-	if IsBucketLowerAlnum(b) {
-		return true
+// 0 = valid, 1 = length, 2 = start/end, 3 = char, 4 = adjacent dots, 5 = dot-hyphen, 6 = ipv4
+@NoGC
+fun ValidateBucketNameCode(bs: Slice[U8]) -> I64 {
+	let n = bs.Len()
+	if n < BUCKET_MIN_LEN || n > BUCKET_MAX_LEN {
+		return 1
 	}
-	b == b'-' || b == b'.'
-}
-
-fun IsBucketIpv4Form(bucket: String) -> Bool {
+	if !IsBucketLowerAlnum(bs[0]) || !IsBucketLowerAlnum(bs[n - 1]) {
+		return 2
+	}
+	var prevDot = false
+	var prevHyphen = false
+	var ipv4Possible = true
 	var dots: I64 = 0
 	var labelLen: I64 = 0
 	var labelVal: I64 = 0
 	var i: I64 = 0
-	for i < bucket.Len() {
-		let b = bucket.ByteAt(i)
-		if b == b'.' {
-			if labelLen == 0 || labelLen > 3 || labelVal > 255 {
-				return false
-			}
-			dots += 1
-			labelLen = 0
-			labelVal = 0
+	for i < n {
+		let b = bs[i]
+		if b >= b'a' && b <= b'z' {
+			ipv4Possible = false
+			prevDot = false
+			prevHyphen = false
 		} else if b >= b'0' && b <= b'9' {
-			labelLen += 1
-			labelVal = labelVal * 10 + (b - b'0') as I64
-			if labelLen > 3 || labelVal > 255 {
-				return false
+			if ipv4Possible {
+				labelLen += 1
+				labelVal = labelVal * 10 + (b - b'0') as I64
+				if labelLen > 3 || labelVal > 255 {
+					ipv4Possible = false
+				}
 			}
+			prevDot = false
+			prevHyphen = false
+		} else if b == b'-' {
+			if prevDot {
+				return 5
+			}
+			ipv4Possible = false
+			prevDot = false
+			prevHyphen = true
+		} else if b == b'.' {
+			if prevDot {
+				return 4
+			}
+			if prevHyphen {
+				return 5
+			}
+			if ipv4Possible {
+				if labelLen == 0 || labelLen > 3 || labelVal > 255 {
+					ipv4Possible = false
+				} else {
+					dots += 1
+					labelLen = 0
+					labelVal = 0
+				}
+			}
+			prevDot = true
+			prevHyphen = false
 		} else {
-			return false
+			return 3
 		}
 		i += 1
 	}
-	dots == 3 && labelLen > 0 && labelLen <= 3 && labelVal <= 255
+	if ipv4Possible && dots == 3 && labelLen > 0 && labelLen <= 3 && labelVal <= 255 {
+		return 6
+	}
+	0
 }
 
 /// Validates an S3 bucket name against S3 naming rules.
@@ -190,40 +302,26 @@ fun IsBucketIpv4Form(bucket: String) -> Bool {
 /// adjacent dots and IPv4-formatted names are rejected, and any other byte
 /// (including `/`, `\`, `?`, `#`, spaces, CR, LF, NUL) fails with an `InvalidInput` error.
 pub fun ValidateBucketName(bucket: String) -> Unit ! S3Error {
-	let n = bucket.Len()
-	if n < BUCKET_MIN_LEN || n > BUCKET_MAX_LEN {
+	let code = ValidateBucketNameCode(bucket.Bytes())
+	if code == 0 {
+		return .Ok(.())
+	}
+	if code == 1 {
 		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: length must be 3..63"))
 	}
-	let first = bucket.ByteAt(0)
-	let last = bucket.ByteAt(n - 1)
-	if !IsBucketLowerAlnum(first) || !IsBucketLowerAlnum(last) {
+	if code == 2 {
 		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: must start and end with a lowercase letter or digit"))
 	}
-	var prevDot = false
-	var prevHyphen = false
-	var i: I64 = 0
-	for i < n {
-		let b = bucket.ByteAt(i)
-		if !IsBucketNameChar(b) {
-			return .Err(S3Error.New(
-				.InvalidInput,
-				"invalid bucket name: only lowercase letters, digits, hyphens, and dots are allowed",
-			))
-		}
-		if b == b'.' && prevDot {
-			return .Err(S3Error.New(.InvalidInput, "invalid bucket name: adjacent dots are not allowed"))
-		}
-		if (b == b'.' && prevHyphen) || (b == b'-' && prevDot) {
-			return .Err(S3Error.New(.InvalidInput, "invalid bucket name: dot and hyphen must not be adjacent"))
-		}
-		prevDot = b == b'.'
-		prevHyphen = b == b'-'
-		i += 1
+	if code == 3 {
+		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: only lowercase letters, digits, hyphens, and dots are allowed"))
 	}
-	if IsBucketIpv4Form(bucket) {
-		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: must not be formatted as an IPv4 address"))
+	if code == 4 {
+		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: adjacent dots are not allowed"))
 	}
-	.Ok(.())
+	if code == 5 {
+		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: dot and hyphen must not be adjacent"))
+	}
+	.Err(S3Error.New(.InvalidInput, "invalid bucket name: must not be formatted as an IPv4 address"))
 }
 
 /// S3-compatible object storage endpoint & credential configuration.

@@ -29,7 +29,7 @@
 
 ```toml
 [dependencies]
-"lin-community/s3" = "0.3.1"
+"lin-community/s3" = "0.3.3"
 ```
 
 ```bash
@@ -100,6 +100,23 @@ pub fun PutImmutable(client: s3.S3Client) -> s3.PutObjectOutput ! s3.S3Error {
 - **证书校验与自定义 CA**：默认严格校验服务端证书链与主机名；可通过 `S3Config.WithRootCaPem(pem)` 或 `S3Client.WithRootCaPem(pem)` 指定自定义根 CA PEM。
 - **超时与响应限制**：通过 `WithTimeoutMs` 配置读写超时（默认 15000 ms）；响应头上限 64 KiB、响应体上限 64 MiB，超限或截断返回结构化 `S3Error`。
 - **结构化错误**：全部公开可失败 API 返回 `T ! S3Error`，携带 `kind: S3ErrorKind`（`InvalidInput`、`InvalidConfig`、`Protocol`、`Parse`、`LimitExceeded`、`Timeout`、`Io`、`Tls`、`Service`、`Internal`）、`message` 及 S3 XML 错误字段（`statusCode`、`code`、`resource`、`requestId`、`hostId`），均实现 `Eq` 与 `ToString`。
+
+## 性能基准
+
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`）实测对比：
+
+| 基准项 | `0.3.2` 基线 | `0.3.3` 优化后 | 加速比 | Allocs / op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchS3PlainRequestWireHeadBuild` | `3.7 us` | `1.1 us` | **3.36x** | `16 -> 3` |
+| `BenchS3ListObjectsV2Xml200` | `637.2 us` (`64.0 MB/s`) | `196.4 us` (`207.6 MB/s`) | **3.24x** | `611 -> 200` |
+| `BenchParseListObjectsV2Xml` | `58.6 us` (`59.9 MB/s`) | `18.4 us` (`190.6 MB/s`) | **3.18x** | `48 -> 24` |
+| `BenchS3UriEncodeAndQueryCanonical` | `3.4 us` | `1.4 us` | **2.43x** | `16 -> 8` |
+| `BenchS3SigV4Sign` | `14.6 us` | `7.7 us` | **1.90x** | `55 -> 20` |
+| `BenchValidateBucketName` | `73.8 ns` | `40.9 ns` | **1.80x** | `0 -> 0` |
+| `BenchSignRequestV4` | `12.8 us` | `7.2 us` | **1.78x** | `52 -> 19` |
+| `BenchS3PresignGetUrl` | `11.7 us` | `7.0 us` | **1.67x** | `52 -> 18` |
+| `BenchS3LargeObjectChunkedDecode1MB` | `79.1 us` (`12.35 GB/s`) | `48.0 us` (`20.33 GB/s`) | **1.65x** | `23 -> 2` |
+| `BenchS3ResolveTargetAndCanonicalUri` | `1.8 us` | `1.1 us` | **1.64x** | `13 -> 5` |
 
 ## 已知限制（Known Limitations）
 

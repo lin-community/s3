@@ -993,3 +993,88 @@ fun TestTortureConcurrentSigV4PresignXmlValidationRaceStress(t: ^testing.Test) {
 	}
 	t.Equal(totalOk, workerCount * roundsPerWorker)
 }
+
+@Test
+fun TestTortureSinglePassXmlAndLongFallbackParity(t: ^testing.Test) {
+	// 1. Self-closing tags, comments/CDATA/entities inside numeric/boolean/text fields, and CommonPrefixes.
+	let xml = #"<?xml version="1.0" encoding="UTF-8"?>"# + "<ListBucketResult>" +
+		"<Name>bkt<!--c-->1</Name>" + "<Prefix/>" + "<Delimiter>/</Delimiter>" +
+		"<KeyCount><!--n-->2</KeyCount>" + "<MaxKeys>1000</MaxKeys>" +
+		"<IsTruncated>  TRUE  </IsTruncated>" +
+		"<NextContinuationToken>tok&amp;1</NextContinuationToken>" +
+		"<Contents><Key>a&amp;b</Key><Size><!--sz-->&#52;&#50;</Size><ETag>&quot;e1&quot;</ETag><StorageClass>STANDARD</StorageClass></Contents>" +
+		"<Contents/>" + "<CommonPrefixes><Prefix>dir/</Prefix></CommonPrefixes>" +
+		"<CommonPrefixes><Prefix/></CommonPrefixes>" + "</ListBucketResult>"
+	let res = match ParseListObjectsV2Xml(xml) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("single-pass XML edge case failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(res.name, "bkt1")
+	t.Equal(res.prefix, "")
+	t.Equal(res.delimiter, "/")
+	t.Equal(res.keyCount, 2 as I64)
+	t.Equal(res.maxKeys, 1000 as I64)
+	t.Assert(res.isTruncated, "IsTruncated should match case-insensitively with surrounding spaces")
+	t.Equal(res.nextContinuationToken, "tok&1")
+	t.Equal(res.contents.Len(), 2 as I64)
+	t.Equal(res.contents[0].key, "a&b")
+	t.Equal(res.contents[0].size, 42 as I64)
+	t.Equal(res.contents[0].etag, #""e1""#)
+	t.Equal(res.contents[1].key, "")
+	t.Equal(res.contents[1].size, 0 as I64)
+	t.Equal(res.commonPrefixes.Len(), 1 as I64)
+	t.Equal(res.commonPrefixes[0], "dir/")
+
+	// 2. Trailing NUL or trailing custom entity after valid fields MUST still fail closed.
+	if let .Ok(_) = ParseListObjectsV2Xml("<ListBucketResult><Name>ok</Name><Extra>&evil;</Extra></ListBucketResult>") {
+		t.Fail("trailing custom entity must fail closed")
+	}
+	if let .Ok(_) = ParseErrorXml("<Error><Code>NoSuchKey</Code><Extra>&evil;</Extra></Error>", 404) {
+		t.Fail("ParseErrorXml trailing custom entity must fail closed")
+	}
+	match ParseErrorXml("<Error><Code>NoSuchKey</Code><Message><![CDATA[raw<msg>]]></Message><HostId/></Error>", 404) {
+		.Ok(se) => {
+			t.Equal(se.code, "NoSuchKey")
+			t.Equal(se.message, "raw<msg>")
+			t.Equal(se.hostId, "")
+		}
+		.Err(e) => t.Fail("ParseErrorXml CDATA/self-closing failed: " + e.ToString())
+	}
+
+	// 3. Long (>256B) URI encoding, XmlUnescape, and SigV4/Presign heap-fallback parity.
+	let longKeySb = StringBuilder.WithCapacity(320)
+	var i: I64 = 0
+	for i < 32 {
+		longKeySb.Append("seg ment/0")
+		i += 1
+	}
+	let longKey = longKeySb.Build()
+	let enc = UriEncode(longKey, false)
+	t.Assert(enc.Contains("seg%20ment/0"), "long UriEncode fallback must encode spaces")
+	t.Equal(enc.Len(), longKey.Len() + 64)
+
+	let longXmlSb = StringBuilder.WithCapacity(320)
+	i = 0
+	for i < 40 {
+		longXmlSb.Append("&amp;12345")
+		i += 1
+	}
+	let longUnesc = XmlUnescape(longXmlSb.Build())
+	t.Equal(longUnesc.Len(), 240 as I64)
+
+	let cfg = S3Config.Minio("http://127.0.0.1:9000", AWS_TEST_ACCESS_KEY, AWS_TEST_SECRET_KEY)
+	match ResolveRequestTarget(cfg, "long-bucket-name", longKey) {
+		.Ok(tgt) => t.Assert(
+			tgt.baseUrl.StartsWith("http://127.0.0.1:9000/long-bucket-name/seg%20ment/0"),
+			"long target fallback",
+		)
+		.Err(e) => t.Fail("long ResolveRequestTarget failed: " + e.ToString())
+	}
+	match PresignGetAt(cfg, "long-bucket-name", longKey, 3600, AWS_TEST_DATE) {
+		.Ok(u) => t.Assert(u.Contains("&X-Amz-Signature="), "long presign fallback")
+		.Err(e) => t.Fail("long PresignGetAt failed: " + e.ToString())
+	}
+}

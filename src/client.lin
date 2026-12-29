@@ -4,6 +4,7 @@
 
 @file:When(BuildTarget.HAS_NET)
 
+import core.sort
 import std.io
 import std.net
 import std.time
@@ -85,25 +86,21 @@ struct PooledTlsConn {
 
 fun LowercaseHeaders(headers: Map[String, String]) -> Map[String, String] {
 	let out: Map[String, String] = [:]
-	let keys = headers.Keys()
-	var i: I64 = 0
-	for i < keys.Len() {
-		let k = keys[i]
-		out.Set(AsciiToLower(TrimSpaces(k)), headers.GetOr(k, ""))
-		i += 1
+	for k, v in headers {
+		out.Set(AsciiToLower(TrimSpaces(k)), v)
 	}
 	out
 }
 
 fun GetHeaderCI(headers: Map[String, String], lowerName: String) -> String {
-	let keys = headers.Keys()
-	var i: I64 = 0
-	for i < keys.Len() {
-		let k = keys[i]
-		if AsciiToLower(TrimSpaces(k)) == lowerName {
-			return headers.GetOr(k, "")
+	let targetBs = lowerName.Bytes()
+	for k, v in headers {
+		let kb = k.Bytes()
+		let a = FindTrimStart(kb, 0, kb.Len())
+		let b = FindTrimEnd(kb, a, kb.Len())
+		if AsciiEqIgnoreCaseSlice(kb[a..b], targetBs) {
+			return v
 		}
-		i += 1
 	}
 	""
 }
@@ -129,12 +126,31 @@ fun SliceBytesToString(src: List[U8], start: I64, end: I64) -> String {
 	String.FromBytes(src.AsSlice()[start..end])
 }
 
-fun FindCrlfCrlfBytes(buf: List[U8], fromPos: I64) -> I64 {
-	let n = buf.Len()
+@NoGC
+fun FindCrlfCrlfSlice(bs: Slice[U8], fromPos: I64) -> I64 {
+	let n = bs.Len()
 	var i = if fromPos < 0 { 0 } else { fromPos }
 	let limit = n - 4
 	for i <= limit {
-		if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
+		if bs[i] == b'\r' && bs[i + 1] == b'\n' && bs[i + 2] == b'\r' && bs[i + 3] == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun FindCrlfCrlfBytes(buf: List[U8], fromPos: I64) -> I64 {
+	FindCrlfCrlfSlice(buf.AsSlice(), fromPos)
+}
+
+@NoGC
+fun FindCrlfSlice(bs: Slice[U8], fromPos: I64) -> I64 {
+	let n = bs.Len()
+	var i = if fromPos < 0 { 0 } else { fromPos }
+	let limit = n - 2
+	for i <= limit {
+		if bs[i] == b'\r' && bs[i + 1] == b'\n' {
 			return i
 		}
 		i += 1
@@ -143,16 +159,16 @@ fun FindCrlfCrlfBytes(buf: List[U8], fromPos: I64) -> I64 {
 }
 
 fun FindCrlfBytes(buf: List[U8], fromPos: I64) -> I64 {
-	let n = buf.Len()
-	var i = if fromPos < 0 { 0 } else { fromPos }
-	let limit = n - 2
-	for i <= limit {
-		if buf[i] == b'\r' && buf[i + 1] == b'\n' {
-			return i
-		}
-		i += 1
-	}
-	-1
+	FindCrlfSlice(buf.AsSlice(), fromPos)
+}
+
+@NoGC
+fun ParseChunkSizeLineSlice(bs: Slice[U8], start: I64, end: I64) -> I64 {
+	let semi = FindByteSlice(bs, b';', start, end)
+	let hexEnd = if semi >= 0 { semi } else { end }
+	let a = FindTrimStart(bs, start, hexEnd)
+	let b = FindTrimEnd(bs, a, hexEnd)
+	ParseHexSlice(bs, a, b)
 }
 
 fun ConnectionHasToken(headerVal: String, tokenLower: String) -> Bool {
@@ -186,30 +202,30 @@ fun CanReuseHttpConn(isHttp11: Bool, connHdr: String) -> Bool {
 	ConnectionHasToken(connHdr, "keep-alive")
 }
 
-fun DecodeChunkedBodyBytes(raw: List[U8], startPos: I64) -> List[U8] ! S3Error {
-	let out: List[U8] = []
+// Pass 1 (@NoGC): validates the chunked body stream and computes exact decoded byte count.
+// Returns (totalBytes, errCode):
+// 0 = ok, 1 = missing CRLF, 2 = size line limit, 3 = invalid size,
+// 4 = body exceeds 64 MiB, 5 = truncated chunk, 6 = missing chunk trailer CRLF, 7 = truncated response
+@NoGC
+fun ValidateAndMeasureChunkedBody(bs: Slice[U8], startPos: I64) -> struct(I64, I64) {
+	let n = bs.Len()
 	var pos = startPos
-	let n = raw.Len()
+	var total: I64 = 0
 	var sawZero = false
 	for pos < n {
-		let crlf = FindCrlfBytes(raw, pos)
+		let crlf = FindCrlfSlice(bs, pos)
 		if crlf < 0 {
-			return .Err(S3Error.New(.Protocol, "malformed chunked transfer-encoding (missing CRLF)"))
+			return .(0, 1)
 		}
 		if crlf - pos > MAX_CHUNK_SIZE_LINE_BYTES {
-			return .Err(S3Error.New(.LimitExceeded, "chunked size line exceeds limit"))
+			return .(0, 2)
 		}
-		var sizeHex = SliceBytesToString(raw, pos, crlf)
-		let semi = FindSubstringFrom(sizeHex, ";", 0)
-		if semi >= 0 {
-			sizeHex = sizeHex[0..semi]
+		let chunkSize = ParseChunkSizeLineSlice(bs, pos, crlf)
+		if chunkSize < 0 {
+			return .(0, 3)
 		}
-		let chunkSize = match ParseHexI64(TrimSpaces(sizeHex)) {
-			.Some(sz) => sz
-			.None => return .Err(S3Error.New(.Protocol, "invalid chunk size in chunked response"))
-		}
-		if chunkSize > MAX_RESPONSE_BODY_BYTES - out.Len() {
-			return .Err(S3Error.New(.LimitExceeded, "HTTP response body exceeds 64 MiB"))
+		if chunkSize > MAX_RESPONSE_BODY_BYTES - total {
+			return .(0, 4)
 		}
 		pos = crlf + 2
 		if chunkSize == 0 {
@@ -217,17 +233,62 @@ fun DecodeChunkedBodyBytes(raw: List[U8], startPos: I64) -> List[U8] ! S3Error {
 			break
 		}
 		if pos + chunkSize + 2 > n {
-			return .Err(S3Error.New(.Protocol, "truncated chunk payload"))
+			return .(0, 5)
 		}
-		out.AppendSlice(raw.AsSlice()[pos..pos + chunkSize])
+		total += chunkSize
 		pos += chunkSize
-		if raw[pos] != b'\r' || raw[pos + 1] != b'\n' {
-			return .Err(S3Error.New(.Protocol, "malformed chunked transfer-encoding (missing chunk trailer CRLF)"))
+		if bs[pos] != b'\r' || bs[pos + 1] != b'\n' {
+			return .(0, 6)
 		}
 		pos += 2
 	}
 	if !sawZero {
+		return .(0, 7)
+	}
+	.(total, 0)
+}
+
+fun DecodeChunkedBodyBytes(raw: List[U8], startPos: I64) -> List[U8] ! S3Error {
+	let bs = raw.AsSlice()
+	let m = ValidateAndMeasureChunkedBody(bs, startPos)
+	let totalBytes = m.0
+	let errCode = m.1
+	if errCode != 0 {
+		if errCode == 1 {
+			return .Err(S3Error.New(.Protocol, "malformed chunked transfer-encoding (missing CRLF)"))
+		}
+		if errCode == 2 {
+			return .Err(S3Error.New(.LimitExceeded, "chunked size line exceeds limit"))
+		}
+		if errCode == 3 {
+			return .Err(S3Error.New(.Protocol, "invalid chunk size in chunked response"))
+		}
+		if errCode == 4 {
+			return .Err(S3Error.New(.LimitExceeded, "HTTP response body exceeds 64 MiB"))
+		}
+		if errCode == 5 {
+			return .Err(S3Error.New(.Protocol, "truncated chunk payload"))
+		}
+		if errCode == 6 {
+			return .Err(S3Error.New(.Protocol, "malformed chunked transfer-encoding (missing chunk trailer CRLF)"))
+		}
 		return .Err(S3Error.New(.Protocol, "truncated chunked HTTP response"))
+	}
+	if totalBytes == 0 {
+		return .Ok([])
+	}
+	let out = List[U8].WithCapacity(totalBytes)
+	var pos = startPos
+	let n = bs.Len()
+	for pos < n {
+		let crlf = FindCrlfSlice(bs, pos)
+		let chunkSize = ParseChunkSizeLineSlice(bs, pos, crlf)
+		pos = crlf + 2
+		if chunkSize == 0 {
+			break
+		}
+		out.AppendSlice(bs[pos..pos + chunkSize])
+		pos += chunkSize + 2
 	}
 	.Ok(out)
 }
@@ -301,6 +362,61 @@ fun SendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> Unit ! S3Error {
 	}
 }
 
+struct PlainHeaderEntry {
+	key: String
+	value: String
+}
+
+fun ComparePlainHeaderEntryOrd(a: PlainHeaderEntry, b: PlainHeaderEntry) -> Ordering {
+	let c = CompareSlices(a.key.Bytes(), b.key.Bytes())
+	if c < 0 {
+		return .Less
+	}
+	if c > 0 {
+		return .Greater
+	}
+	.Equal
+}
+
+@NoGC
+fun WriteSliceToArr1024(var dst: Array[U8, 1024], pos: I64, src: Slice[U8]) -> I64 {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		dst[pos + i] = src[i]
+		i += 1
+	}
+	pos + n
+}
+
+@NoGC
+fun WriteI64ToArr1024(var dst: Array[U8, 1024], pos: I64, value: I64) -> I64 {
+	if value == 0 {
+		dst[pos] = b'0'
+		return pos + 1
+	}
+	var v = value
+	var p = pos
+	if v < 0 {
+		dst[p] = b'-'
+		p += 1
+		v = -v
+	}
+	var digits = Array[U8, 24].Zero()
+	var dn: I64 = 0
+	for v > 0 {
+		digits[dn] = (b'0' as I64 + v % 10) as U8
+		dn += 1
+		v = v / 10
+	}
+	for dn > 0 {
+		dn -= 1
+		dst[p] = digits[dn]
+		p += 1
+	}
+	p
+}
+
 /// Builds the CRLF-terminated HTTP/1.1 request head for a signed plain-`http://` request.
 ///
 /// Headers are emitted in deterministic lexicographic order with `Content-Length` added
@@ -312,27 +428,89 @@ fun BuildPlainHttpHeadWire(
 	bodyLen: I64,
 	keepAlive: Bool,
 ) -> String {
-	let headWire = StringBuilder.New()
+	let entries = List[PlainHeaderEntry].WithCapacity(headers.Len())
+	var hasContentLength = false
+	var headersLen: I64 = 0
+	for k, v in headers {
+		if !hasContentLength && AsciiEqIgnoreCaseSlice(k.Bytes(), b"content-length") {
+			hasContentLength = true
+		}
+		headersLen += k.Len() + v.Len() + 4
+		entries.Push(PlainHeaderEntry{ key: k; value: v })
+	}
+	let n = entries.Len()
+	if n > 1 {
+		if n <= 24 {
+			var s: I64 = 1
+			for s < n {
+				let cur = entries[s]
+				var j = s - 1
+				for j >= 0 && CompareSlices(entries[j].key.Bytes(), cur.key.Bytes()) > 0 {
+					entries.Set(j + 1, entries[j])
+					j -= 1
+				}
+				entries.Set(j + 1, cur)
+				s += 1
+			}
+		} else {
+			var view = entries.SubMut(0, n)
+			sort.SortBy[MutListView[PlainHeaderEntry], PlainHeaderEntry](var view, ComparePlainHeaderEntryOrd)
+		}
+	}
+
+	let needContentLen = !hasContentLength && (bodyLen > 0 || upperMethod == "PUT" || upperMethod == "POST")
+	let estCap = upperMethod.Len() + reqTarget.Len() + headersLen + 80
+	if estCap <= 1024 {
+		var tmp = Array[U8, 1024].Zero()
+		var p = WriteSliceToArr1024(var tmp, 0, upperMethod.Bytes())
+		tmp[p] = b' '
+		p += 1
+		p = WriteSliceToArr1024(var tmp, p, reqTarget.Bytes())
+		p = WriteSliceToArr1024(var tmp, p, b" HTTP/1.1\r\n")
+		var i: I64 = 0
+		for i < n {
+			let e = entries[i]
+			p = WriteSliceToArr1024(var tmp, p, e.key.Bytes())
+			tmp[p] = b':'
+			tmp[p + 1] = b' '
+			p += 2
+			p = WriteSliceToArr1024(var tmp, p, e.value.Bytes())
+			tmp[p] = b'\r'
+			tmp[p + 1] = b'\n'
+			p += 2
+			i += 1
+		}
+		if needContentLen {
+			p = WriteSliceToArr1024(var tmp, p, b"Content-Length: ")
+			p = WriteI64ToArr1024(var tmp, p, bodyLen)
+			tmp[p] = b'\r'
+			tmp[p + 1] = b'\n'
+			p += 2
+		}
+		if keepAlive {
+			p = WriteSliceToArr1024(var tmp, p, b"Connection: keep-alive\r\n\r\n")
+		} else {
+			p = WriteSliceToArr1024(var tmp, p, b"Connection: close\r\n\r\n")
+		}
+		return String.FromBytes(tmp.AsSlice()[0..p])
+	}
+
+	let headWire = StringBuilder.WithCapacity(estCap)
 	headWire.Append(upperMethod)
 	headWire.AppendByte(b' ')
 	headWire.Append(reqTarget)
 	headWire.Append(" HTTP/1.1\r\n")
 
-	let hdrKeys = SortStrings(headers.Keys())
-	var hasContentLength = false
 	var i: I64 = 0
-	for i < hdrKeys.Len() {
-		let k = hdrKeys[i]
-		if AsciiToLower(k) == "content-length" {
-			hasContentLength = true
-		}
-		headWire.Append(k)
+	for i < n {
+		let e = entries[i]
+		headWire.Append(e.key)
 		headWire.Append(": ")
-		headWire.Append(headers.GetOr(k, ""))
+		headWire.Append(e.value)
 		headWire.Append("\r\n")
 		i += 1
 	}
-	if !hasContentLength && (bodyLen > 0 || upperMethod == "PUT" || upperMethod == "POST") {
+	if needContentLen {
 		headWire.Append("Content-Length: ")
 		headWire.AppendI64(bodyLen)
 		headWire.Append("\r\n")
