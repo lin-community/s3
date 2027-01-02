@@ -86,7 +86,6 @@ fun TestS3StreamingMultipartUploadWormAndKeepAliveReuse(t: ^testing.Test) {
 	let sawLockMode = box false
 	let sawPart1 = box false
 	let sawPart2 = box false
-	let doneCh = Channel[Bool].New(1)
 
 	let srv = spawn {
 		// Accept ONE keep-alive TCP connection and serve 4 sequential S3 requests on it!
@@ -134,7 +133,6 @@ fun TestS3StreamingMultipartUploadWormAndKeepAliveReuse(t: ^testing.Test) {
 			}
 			.Err(_) => {}
 		}
-		_ = doneCh <- true
 	}
 
 	let cfg = S3Config.Minio("http://127.0.0.1:" + port.ToString(), "AKIA", "SECRET")
@@ -165,7 +163,6 @@ fun TestS3StreamingMultipartUploadWormAndKeepAliveReuse(t: ^testing.Test) {
 	t.Equal(done.etag, #""mp-etag-2""#, "multipart completed ETag")
 	t.Equal(client.IdleConnCount(), 1, "keep-alive connection pooled after completion")
 	client.Close()
-	_ = <-doneCh
 	_ = srv.Join()
 	listener.Close()
 

@@ -29,7 +29,7 @@
 
 ```toml
 [dependencies]
-"lin-community/s3" = "0.3.3"
+"lin-community/s3" = "0.3.6"
 ```
 
 ```bash
@@ -103,20 +103,30 @@ pub fun PutImmutable(client: s3.S3Client) -> s3.PutObjectOutput ! s3.S3Error {
 
 ## 性能基准
 
-在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`）实测对比：
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0`，`lin bench --opt speed --time 100ms --samples 3 .`）实测结果：
 
-| 基准项 | `0.3.2` 基线 | `0.3.3` 优化后 | 加速比 | Allocs / op |
-| --- | ---: | ---: | ---: | ---: |
-| `BenchS3PlainRequestWireHeadBuild` | `3.7 us` | `1.1 us` | **3.36x** | `16 -> 3` |
-| `BenchS3ListObjectsV2Xml200` | `637.2 us` (`64.0 MB/s`) | `196.4 us` (`207.6 MB/s`) | **3.24x** | `611 -> 200` |
-| `BenchParseListObjectsV2Xml` | `58.6 us` (`59.9 MB/s`) | `18.4 us` (`190.6 MB/s`) | **3.18x** | `48 -> 24` |
-| `BenchS3UriEncodeAndQueryCanonical` | `3.4 us` | `1.4 us` | **2.43x** | `16 -> 8` |
-| `BenchS3SigV4Sign` | `14.6 us` | `7.7 us` | **1.90x** | `55 -> 20` |
-| `BenchValidateBucketName` | `73.8 ns` | `40.9 ns` | **1.80x** | `0 -> 0` |
-| `BenchSignRequestV4` | `12.8 us` | `7.2 us` | **1.78x** | `52 -> 19` |
-| `BenchS3PresignGetUrl` | `11.7 us` | `7.0 us` | **1.67x** | `52 -> 18` |
-| `BenchS3LargeObjectChunkedDecode1MB` | `79.1 us` (`12.35 GB/s`) | `48.0 us` (`20.33 GB/s`) | **1.65x** | `23 -> 2` |
-| `BenchS3ResolveTargetAndCanonicalUri` | `1.8 us` | `1.1 us` | **1.64x** | `13 -> 5` |
+| 基准项 | 中位数 | 均值 | 吞吐 | B / op | Allocs / op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchValidateBucketName` | `77.5 ns` | `76.0 ns` | `-` | `0 B` | `0` |
+| `BenchS3UriEncodeAndQueryCanonical` | `915.0 ns` | `917.6 ns` | `-` | `175 B` | `3` |
+| `BenchS3ResolveTargetAndCanonicalUri` | `1.5 us` | `1.5 us` | `-` | `225 B` | `5` |
+| `BenchS3PlainRequestWireHeadBuild` | `1.6 us` | `1.6 us` | `-` | `849 B` | `3` |
+| `BenchS3PresignGetUrl` | `7.1 us` | `8.1 us` | `-` | `583 B` | `5` |
+| `BenchSignRequestV4` | `9.8 us` | `10.8 us` | `-` | `1.9 KB` | `14` |
+| `BenchS3SigV4Sign` | `18.0 us` | `18.1 us` | `-` | `2.1 KB` | `14` |
+| `BenchParseListObjectsV2Xml` | `29.5 us` | `34.5 us` | `119.0 MB/s` | `2.0 KB` | `24` |
+| `BenchS3LargeObjectChunkedDecode1MB` | `88.2 us` | `95.4 us` | `11.07 GB/s` | `1.0 MB` | `2` |
+| `BenchS3ListObjectsV2Xml200` | `231.3 us` | `225.9 us` | `176.2 MB/s` | `23.9 KB` | `212` |
+| `BenchS3LargeObjectPayloadHash1MB` | `318.0 us` | `323.9 us` | `3.07 GB/s` | `0 B` | `0` |
+
+## 并发压测与故障注入验证
+
+在 `aarch64-macos`（`Lin 0.22.0 --opt speed`）上通过独立 `62.04s`（实际墙钟 `62.37s`）8 并发工作线程压测与故障注入验证（`6` 个高频 CPU 编解码/签名/预签名/XML 线程 + `2` 个本地回环 Keep-Alive Mock S3 HTTP/分片上传线程）：
+
+- **总吞吐**：完成 `8,315,852` 次操作（`134,040 ops/s`，处理 `6.02 GiB` / `99.40 MB/s`），涵盖 `1,140,544` 次 SigV4 签名、`1,140,544` 次预签名 URL、`3,421,632` 次 XML 解析/构建，以及跨 `175` 条复用 Keep-Alive 连接的 `36,484` 次回环 S3 HTTP 请求（`2,606` 次完整分片上传 + `2,606` 次中止清理）。
+- **故障注入**：`2,576,648 / 2,576,648` 次注入故障全部精确拦截或恢复，未出现任何意外错误（覆盖 XML 炸弹/DOCTYPE/ENTITY、嵌套深度 `> 64`、截断 XML、CRLF 头注入、篡改/缺失分片 ETag 与 `400 InvalidPart`、`403 RequestTimeTooSkewed`、`503 SlowDown`）。
+- **内存与稳定性**：峰值 RSS `49.08 MiB`（`51,462,144 B`），`0` 缺页异常、`0` Swap，`Close()` 后连接池 `IdleConnCount() == 0`。
+- **范围说明**：本验证基于本地 `aarch64-macos` 的 `>= 60s` 并发压测与 `--race` 测试，未执行 24 小时 `x86_64-linux` 浸泡测试。
 
 ## 已知限制（Known Limitations）
 

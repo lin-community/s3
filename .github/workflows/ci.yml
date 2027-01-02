@@ -67,7 +67,7 @@ jobs:
               echo "FAIL: $f has $lines lines (> 600)"
               exit 1
             fi
-            if grep -nE '\bunsafe\b|\bstd\.ffi\b|\bcore\.ffi\b|@Extern|@Link|//\s*TODO' "$f"; then
+            if grep -nE '\bunsafe\b|\bstd\.ffi\b|\bcore\.ffi\b|@Extern|@Link|//\s*(TODO|FIXME)' "$f"; then
               echo "FAIL: forbidden unsafe/FFI/TODO pattern in $f"
               exit 1
             fi

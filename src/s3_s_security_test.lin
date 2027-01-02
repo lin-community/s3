@@ -1,0 +1,576 @@
+//! Golden security, negative/boundary, fault-injection, and concurrent `--race` regression tests for `s3`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.net
+import std.testing
+import std.time
+
+fun AssertErrKind[T](t: ^testing.Test, res: T ! S3Error, want: S3ErrorKind, msg: String) {
+	match res {
+		.Ok(_) => t.Fail("expected error (" + want.ToString() + "): " + msg)
+		.Err(e) => t.Equal(e.kind == want, true, msg + " (got " + e.kind.ToString() + ": " + e.message + ")")
+	}
+}
+
+fun MustOk[T](res: T ! S3Error, ctx: String) -> T {
+	match res {
+		.Ok(v) => v
+		.Err(e) => panic (ctx + ": " + e.ToString())
+	}
+}
+
+fun HttpWireResp(statusLine: String, extraHdr: String, body: String) -> String {
+	statusLine + "\r\nConnection: keep-alive\r\n" + extraHdr + "Content-Length: " +
+		body.Len().ToString() + "\r\n\r\n" + body
+}
+
+fun AssertSvcErr(t: ^testing.Test, err: S3Error, status: I64, code: String, reqId: String, msg: String) {
+	t.Equal(err.kind == .Service && err.statusCode == status && err.code == code && err.requestId == reqId, true, msg)
+}
+
+@Test
+fun TestS3XmlBombEntityDepthOversizedAndMalformedRejection(t: ^testing.Test) {
+	// 1. Billion-laughs / DOCTYPE / ENTITY XML bomb rejected across all 4 XML parsers.
+	let bomb = #"<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;&lol;&lol;">]><ListBucketResult><Name>&lol2;</Name></ListBucketResult>"#
+	let xxeErr = #"<!DOCTYPE f [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><Error><Code>&xxe;</Code></Error>"#
+	let xxeInit = #"<!DOCTYPE d [<!ENTITY x "y">]><InitiateMultipartUploadResult><UploadId>&x;</UploadId></InitiateMultipartUploadResult>"#
+	let xxeComp = #"<!DOCTYPE d [<!ENTITY x "y">]><CompleteMultipartUploadResult><ETag>&x;</ETag></CompleteMultipartUploadResult>"#
+	AssertErrKind(t, ParseListObjectsV2Xml(bomb), .Parse, "billion-laughs ListBucketResult")
+	AssertErrKind(t, ParseErrorXml(xxeErr, 403), .Parse, "XXE ParseErrorXml")
+	AssertErrKind(t, ParseInitiateMultipartUploadXml(xxeInit), .Parse, "XXE ParseInitiateMultipartUploadXml")
+	AssertErrKind(t, ParseCompleteMultipartUploadXml(xxeComp), .Parse, "XXE ParseCompleteMultipartUploadXml")
+
+	// 2. Custom / invalid / unterminated entity references without DOCTYPE rejected fail-closed.
+	let badEntities = [
+		"<ListBucketResult><Name>&lol9;</Name></ListBucketResult>",
+		"<ListBucketResult><Name>&amp</Name></ListBucketResult>",
+		"<ListBucketResult><Name>&#0;</Name></ListBucketResult>",
+		"<ListBucketResult><Name>&#xD800;</Name></ListBucketResult>",
+		"<ListBucketResult><Name>&#x110000;</Name></ListBucketResult>",
+		"<ListBucketResult><Name>&#;</Name></ListBucketResult>",
+	]
+	for bad in badEntities {
+		AssertErrKind(t, ParseListObjectsV2Xml(bad), .Parse, "bad entity")
+	}
+
+	// 3. Deeply nested XML (> MAX_XML_DEPTH = 64) rejected with .LimitExceeded across all parsers.
+	let deepSb = StringBuilder.WithCapacity(1024)
+	deepSb.Append("<ListBucketResult>")
+	var d: I64 = 0
+	for d < 66 {
+		deepSb.Append("<a>")
+		d += 1
+	}
+	deepSb.Append("x")
+	for d > 0 {
+		deepSb.Append("</a>")
+		d -= 1
+	}
+	deepSb.Append("</ListBucketResult>")
+	let deepXml = deepSb.Build()
+	AssertErrKind(t, ParseListObjectsV2Xml(deepXml), .LimitExceeded, "depth > 64 ListBucketResult")
+	AssertErrKind(t, ParseErrorXml(deepXml, 500), .LimitExceeded, "depth > 64 Error")
+	AssertErrKind(t, ParseInitiateMultipartUploadXml(deepXml), .LimitExceeded, "depth > 64 InitiateMultipart")
+	AssertErrKind(t, ParseCompleteMultipartUploadXml(deepXml), .LimitExceeded, "depth > 64 CompleteMultipart")
+
+	// Valid boundary depth (60 <= 64) passes ValidateXmlDocument.
+	let okDepthSb = StringBuilder.WithCapacity(640)
+	var od: I64 = 0
+	for od < 60 {
+		okDepthSb.Append("<a>")
+		od += 1
+	}
+	for od > 0 {
+		okDepthSb.Append("</a>")
+		od -= 1
+	}
+	_ = MustOk(ValidateXmlDocument(okDepthSb.Build()), "depth 60 XML valid")
+
+	// 4. Oversized XML (> 16 MiB) rejected with .LimitExceeded.
+	let chunk64k = StringBuilder.WithCapacity(65536)
+	var ci: I64 = 0
+	for ci < 1024 {
+		chunk64k.Append("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+		ci += 1
+	}
+	let block = chunk64k.Build()
+	let hugeSb = StringBuilder.WithCapacity(MAX_XML_BYTES + 64)
+	hugeSb.Append("<Error><Code>")
+	var bi: I64 = 0
+	for bi < 256 {
+		hugeSb.Append(block)
+		bi += 1
+	}
+	hugeSb.Append("</Code></Error>")
+	let hugeXml = hugeSb.Build()
+	t.Equal(hugeXml.Len() > MAX_XML_BYTES, true, "huge XML exceeds 16 MiB")
+	AssertErrKind(t, ParseErrorXml(hugeXml, 500), .LimitExceeded, "oversized Error XML")
+	AssertErrKind(t, ParseListObjectsV2Xml(hugeXml), .LimitExceeded, "oversized ListBucketResult XML")
+
+	// 5. Truncated and malformed XML payloads rejected with .Parse.
+	let malformed = [
+		"",
+		"   ",
+		"<ListBucketResult><Name>demo",
+		"<ListBucketResult><Contents><Key>a.txt</Key></ListBucketResult>",
+		"<ListBucketResult><Name>a</Wrong></ListBucketResult>",
+		"<ListBucketResult><Name>a</Name></ListBucketResult><Extra/>",
+		"junk<ListBucketResult><Name>a</Name></ListBucketResult>",
+		"<ListBucketResult><!-- unclosed comment",
+		"<ListBucketResult><![CDATA[unclosed cdata",
+		#"<?xml version="1.0" unclosed"#,
+		"<ListBucketResult><Name>a</Name></ListBucketResult><",
+		"<ListBucketResult><Name>a\0b</Name></ListBucketResult>",
+		"<WrongRoot><Name>demo</Name></WrongRoot>",
+	]
+	for badXml in malformed {
+		AssertErrKind(t, ParseListObjectsV2Xml(badXml), .Parse, "malformed XML")
+	}
+}
+
+@Test
+fun TestS3SigV4PresignBoundaryAndInjectionRejection(t: ^testing.Test) {
+	let cfg = S3Config.Minio(
+		"http://127.0.0.1:9000",
+		"AKIAIOSFODNN7EXAMPLE",
+		"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+	)
+
+	// 1. Payload hash mismatch changes SigV4 signature; invalid payloadHash fails closed.
+	let h1: Map[String, String] = [:]
+	h1.Set("Host", "127.0.0.1:9000")
+	let reqA = SigV4Request{
+		method: "PUT"
+		path: "/demo/file.bin"
+		query: []
+		headers: h1
+		payloadHash: Sha256Hex("payload-original")
+		accessKey: cfg.accessKey
+		secretKey: cfg.secretKey
+		sessionToken: ""
+		region: "us-east-1"
+		service: "s3"
+		amzDate: "20261228T120000Z"
+	}
+	var reqB = reqA
+	reqB.payloadHash = Sha256Hex("payload-tampered")
+	let sigA = MustOk(SignRequest(reqA), "sign reqA")
+	let sigB = MustOk(SignRequest(reqB), "sign reqB")
+	t.Equal(sigA.signature != sigB.signature, true, "tampered payload hash changes SigV4 signature")
+	t.Equal(sigA.authorizationHeader != sigB.authorizationHeader, true, "tampered payload changes Authorization")
+
+	for badHash in ["abc def", "deadbeef\r\nX-Evil: 1", "dead\0beef", "hash\twith\ttab"] {
+		var badReq = reqA
+		badReq.payloadHash = badHash
+		AssertErrKind(t, SignRequest(badReq), .InvalidInput, "bad payloadHash")
+	}
+
+	// 2. Tampered ETag / XML injection in CompleteMultipartUpload codec.
+	for badEtag in ["", "   ", "\"etag\"\r\nInjected: 1", "etag\0null", "etag\x07bell"] {
+		let p = [CompletedPart{ partNumber: 1; etag: badEtag }]
+		AssertErrKind(t, BuildCompleteMultipartUploadXml(p), .InvalidInput, "bad multipart ETag")
+	}
+	let evilParts = [
+		CompletedPart{
+			partNumber: 1
+			etag: #""abc"</ETag><Part><PartNumber>2</PartNumber><ETag>evil"#
+		},
+	]
+	let injectedXml = MustOk(BuildCompleteMultipartUploadXml(evilParts), "escape injected ETag")
+	t.Equal(FindSubstringFrom(injectedXml, "&lt;/ETag&gt;", 0) >= 0, true, "ETag XML-escaped")
+	t.Equal(FindSubstringFrom(injectedXml, "<PartNumber>2</PartNumber>", 0) < 0, true, "no injected Part")
+
+	// 3. Invalid X-Amz-Date (format, non-digits, calendar overflow, non-leap Feb 29) & expires bounds.
+	let badDates = [
+		"", "20261228T12000Z", "20261228X120000Z", "20261228T120000Y", "20261301T000000Z",
+		"20260001T000000Z", "20250229T120000Z", "20260431T120000Z", "20261228T240000Z",
+		"20261228T126000Z", "20261228T120060Z", "2026122aT120000Z",
+	]
+	for badDate in badDates {
+		var badDateReq = reqA
+		badDateReq.amzDate = badDate
+		AssertErrKind(t, SignRequest(badDateReq), .InvalidInput, "bad amzDate SignRequest: " + badDate)
+		AssertErrKind(t, PresignGetAt(cfg, "demo", "obj.txt", 300, badDate), .InvalidInput, "bad amzDate PresignGetAt")
+	}
+	let leapUrl = MustOk(PresignGetAt(cfg, "demo", "obj.txt", 1, "20240229T235959Z"), "leap-day presign")
+	t.Equal(FindSubstringFrom(leapUrl, "X-Amz-Expires=1", 0) >= 0, true, "min expires=1 accepted")
+	let maxExpUrl = MustOk(PresignPutAt(cfg, "demo", "obj.txt", MAX_PRESIGN_EXPIRES, "20261228T120000Z"), "max expires")
+	t.Equal(FindSubstringFrom(maxExpUrl, "X-Amz-Expires=604800", 0) >= 0, true, "max expires=604800 accepted")
+	t.Equal(FormatAmzDate(0), "19700101T000000Z", "epoch timestamp formats deterministically")
+
+	for badExp in [0, -1, -3600, MAX_PRESIGN_EXPIRES + 1, 99999999] {
+		AssertErrKind(t, PresignGetAt(cfg, "demo", "obj.txt", badExp, "20261228T120000Z"), .InvalidInput, "bad expires")
+	}
+	let reserved = [
+		"X-Amz-Signature", "x-amz-expires", "X-Amz-Credential", "X-Amz-Date",
+		"X-Amz-Security-Token", "",
+	]
+	for rKey in reserved {
+		let qp = [QueryParam.New(rKey, "evil")]
+		AssertErrKind(
+			t,
+			PresignUrlAt(cfg, "GET", "demo", "obj.txt", qp, 60, "20261228T120000Z"),
+			.InvalidInput,
+			"reserved key",
+		)
+	}
+
+	// 4. Header CRLF, method injection, object key traversal/oversize, and bucket-name injection rejected.
+	let badValHdrs: Map[String, String] = [:]
+	badValHdrs.Set("Host", "127.0.0.1:9000")
+	badValHdrs.Set("X-Meta", "ok\r\nX-Injected: pwned")
+	var crlfReq = reqA
+	crlfReq.headers = badValHdrs
+	AssertErrKind(t, SignRequest(crlfReq), .InvalidInput, "CRLF header value")
+
+	let badNameHdrs: Map[String, String] = [:]
+	badNameHdrs.Set("Host", "127.0.0.1:9000")
+	badNameHdrs.Set("X-Bad\r\nName", "val")
+	var badNameReq = reqA
+	badNameReq.headers = badNameHdrs
+	AssertErrKind(t, SignRequest(badNameReq), .InvalidInput, "CRLF header name")
+
+	var badMethodReq = reqA
+	badMethodReq.method = "GET /evil HTTP/1.1\r\n"
+	AssertErrKind(t, SignRequest(badMethodReq), .InvalidInput, "injected HTTP method")
+
+	let longKeySb = StringBuilder.WithCapacity(1030)
+	var ki: I64 = 0
+	for ki < 1025 {
+		longKeySb.AppendByte(b'k')
+		ki += 1
+	}
+	for badKey in [
+		"..", "../secret", "dir/../../etc/passwd", #"dir\..\secret"#, "ok\r\nEvil: 1", "a\0b",
+		longKeySb.Build(),
+	] {
+		AssertErrKind(t, ResolveRequestTarget(cfg, "demo-bucket", badKey), .InvalidInput, "bad object key")
+	}
+	let badBuckets = [
+		"ab",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"UpperBucket",
+		"-leading-dash",
+		"trailing-dash-",
+		"bad..dots",
+		"bad.-mix",
+		"bad-.mix",
+		"192.168.1.1",
+		"bkt/traversal",
+		"bkt?query=1",
+		"bkt\r\nHost: evil",
+	]
+	for badBkt in badBuckets {
+		AssertErrKind(t, ResolveRequestTarget(cfg, badBkt, "obj.txt"), .InvalidInput, "bad bucket: " + badBkt)
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestS3MockLoopbackMultipartFaultInjectionAndSkewSlowDownRecovery(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => panic e.ToString()
+	}
+	let port = listener.Port() as I64
+	let sawFlags = box 0
+	let servedCount = box 0
+
+	let initBody = "<InitiateMultipartUploadResult><Bucket>fault-bkt</Bucket><Key>stream.bin</Key><UploadId>up-fault-1</UploadId></InitiateMultipartUploadResult>"
+	let invBody = "<Error><Code>InvalidPart</Code><Message>ETag mismatch</Message><Resource>/fault-bkt/stream.bin</Resource><RequestId>REQ-INV-4</RequestId><HostId>HOST-4</HostId></Error>"
+	let skewBody = "<Error><Code>RequestTimeTooSkewed</Code><Message>Clock skew too large</Message><Resource>/fault-bkt</Resource><RequestId>REQ-SKEW-5</RequestId><HostId>HOST-5</HostId></Error>"
+	let slowBody = "<Error><Code>SlowDown</Code><Message>Reduce request rate</Message><Resource>/fault-bkt</Resource><RequestId>REQ-SLOW-6</RequestId><HostId>HOST-6</HostId></Error>"
+	let recBody = "<ListBucketResult><Name>fault-bkt</Name><KeyCount>1</KeyCount><MaxKeys>100</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>recovered.txt</Key><LastModified>2026-12-28T00:00:00Z</LastModified><ETag>&quot;ok-7&quot;</ETag><Size>42</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>"
+
+	// 8-step keep-alive fault sequence: init -> part1 ok -> part2 missing ETag -> abort ->
+	// tampered Complete (400 InvalidPart) -> 403 RequestTimeTooSkewed -> 503 SlowDown -> 200 recovery.
+	let srv = spawn {
+		if let .Ok(tcp) = listener.Accept() {
+			var conn = tcp
+			var step: I64 = 0
+			for step < 8 {
+				let raw = ReadOneHttpRequestTest(var conn)
+				if raw == "" {
+					break
+				}
+				*servedCount = *servedCount + 1
+				let wire = if step == 0 {
+					HttpWireResp("HTTP/1.1 200 OK", "", initBody)
+				} else if step == 1 {
+					if FindSubstringFrom(raw, "partNumber=1", 0) >= 0 &&
+							FindSubstringFrom(raw, "uploadId=up-fault-1", 0) >= 0 {
+						*sawFlags = *sawFlags | 1
+					}
+					HttpWireResp("HTTP/1.1 200 OK", "ETag: \"etag-p1\"\r\n", "")
+				} else if step == 2 {
+					if FindSubstringFrom(raw, "partNumber=2", 0) >= 0 {
+						*sawFlags = *sawFlags | 2
+					}
+					HttpWireResp("HTTP/1.1 200 OK", "", "")
+				} else if step == 3 {
+					if raw.StartsWith("DELETE ") && FindSubstringFrom(raw, "uploadId=up-fault-1", 0) >= 0 {
+						*sawFlags = *sawFlags | 4
+					}
+					HttpWireResp("HTTP/1.1 204 No Content", "", "")
+				} else if step == 4 {
+					if FindSubstringFrom(raw, "tampered-etag", 0) >= 0 {
+						*sawFlags = *sawFlags | 8
+					}
+					HttpWireResp("HTTP/1.1 400 Bad Request", "", invBody)
+				} else if step == 5 {
+					HttpWireResp("HTTP/1.1 403 Forbidden", "", skewBody)
+				} else if step == 6 {
+					HttpWireResp("HTTP/1.1 503 Service Unavailable", "", slowBody)
+				} else {
+					HttpWireResp("HTTP/1.1 200 OK", "", recBody)
+				}
+				_ = TrySendAllTcp(conn, wire)
+				step += 1
+			}
+			conn.Close()
+		}
+	}
+
+	let cfg = S3Config.Minio("http://127.0.0.1:" + port.ToString(), "AKIAFAULT", "SECRETFAULT")
+	let client = S3Client.New(cfg).WithKeepAlive(true).WithTimeoutMs(5000)
+	defer {
+		client.Close()
+	}
+
+	var up = MustOk(
+		MultipartUploader.Start(client, "fault-bkt", "stream.bin", "application/octet-stream", 4, .None),
+		"Start",
+	)
+	t.Equal(up.UploadId(), "up-fault-1", "fault uploadId parsed")
+	_ = MustOk(up.WriteChunk("AAAA".Bytes()), "part 1 WriteChunk")
+	AssertErrKind(t, up.WriteChunk("BBBB".Bytes()), .Protocol, "missing ETag on part 2")
+	_ = MustOk(up.Abort(), "Abort partial upload")
+	_ = MustOk(up.Abort(), "idempotent second Abort")
+	AssertErrKind(t, up.WriteChunk("CCCC".Bytes()), .InvalidInput, "WriteChunk after Abort")
+	AssertErrKind(t, up.Finish(), .InvalidInput, "Finish after Abort")
+
+	match client.CompleteMultipartUpload(
+		"fault-bkt",
+		"stream.bin",
+		"up-fault-2",
+		[CompletedPart{ partNumber: 1; etag: #""tampered-etag""# }],
+	) {
+		.Ok(_) => t.Fail("tampered CompleteMultipartUpload must fail")
+		.Err(e) => AssertSvcErr(t, e, 400, "InvalidPart", "REQ-INV-4", "400 InvalidPart parsed")
+	}
+	match client.ListObjectsV2("fault-bkt", "", "", 100, "") {
+		.Ok(_) => t.Fail("403 RequestTimeTooSkewed must fail")
+		.Err(e) => {
+			AssertSvcErr(t, e, 403, "RequestTimeTooSkewed", "REQ-SKEW-5", "403 RequestTimeTooSkewed parsed")
+			t.Equal(e.hostId, "HOST-5", "RequestTimeTooSkewed HostId")
+		}
+	}
+	match client.ListObjectsV2("fault-bkt", "", "", 100, "") {
+		.Ok(_) => t.Fail("503 SlowDown must fail")
+		.Err(e) => AssertSvcErr(t, e, 503, "SlowDown", "REQ-SLOW-6", "503 SlowDown parsed")
+	}
+	let rec = MustOk(client.ListObjectsV2("fault-bkt", "", "", 100, ""), "recovery ListObjectsV2")
+	t.Equal(rec.contents.Len(), 1, "recovered 1 object")
+	t.Equal(rec.contents[0].key, "recovered.txt", "recovered object key")
+	t.Equal(rec.contents[0].etag, #""ok-7""#, "recovered ETag")
+
+	client.Close()
+	_ = srv.Join()
+	listener.Close()
+	t.Equal(*servedCount, 8, "all 8 requests served on 1 keep-alive connection")
+	t.Equal(*sawFlags, 15, "all 4 fault-injection server assertions observed")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun HandleConcurrentMockConn(var conn: net.TcpStream, servedCounter: Mutex[I64]) {
+	conn.SetReadTimeout(time.Duration.FromMillis(5000))
+	let initB = "<InitiateMultipartUploadResult><Bucket>race-bkt</Bucket><Key>mp.bin</Key><UploadId>up-race</UploadId></InitiateMultipartUploadResult>"
+	let compB = "<CompleteMultipartUploadResult><Location>http://127.0.0.1/race-bkt/mp.bin</Location><Bucket>race-bkt</Bucket><Key>mp.bin</Key><ETag>&quot;race-mp-done&quot;</ETag></CompleteMultipartUploadResult>"
+	let listB = "<ListBucketResult><Name>race-bkt</Name><KeyCount>1</KeyCount><MaxKeys>10</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>item.txt</Key><LastModified>2026-12-28T00:00:00Z</LastModified><ETag>&quot;e1&quot;</ETag><Size>5</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>"
+	for {
+		let raw = ReadOneHttpRequestTest(var conn)
+		if raw == "" {
+			break
+		}
+		servedCounter.With { c =>
+			*c = *c + 1
+		}
+		let wire = if FindSubstringFrom(raw, "uploads=", 0) >= 0 {
+			HttpWireResp("HTTP/1.1 200 OK", "", initB)
+		} else if FindSubstringFrom(raw, "partNumber=", 0) >= 0 {
+			HttpWireResp("HTTP/1.1 200 OK", "ETag: \"race-part\"\r\n", "")
+		} else if raw.StartsWith("POST ") && FindSubstringFrom(raw, "uploadId=up-race", 0) >= 0 {
+			HttpWireResp("HTTP/1.1 200 OK", "", compB)
+		} else if FindSubstringFrom(raw, "list-type=2", 0) >= 0 {
+			HttpWireResp("HTTP/1.1 200 OK", "", listB)
+		} else if raw.StartsWith("PUT ") {
+			HttpWireResp("HTTP/1.1 200 OK", "ETag: \"put-ok\"\r\n", "")
+		} else {
+			HttpWireResp("HTTP/1.1 200 OK", "ETag: \"get-ok\"\r\nContent-Type: text/plain\r\n", "hello-race")
+		}
+		if TrySendAllTcp(conn, wire).err != "" {
+			break
+		}
+	}
+	conn.Close()
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestS3ConcurrentRaceSigV4PresignXmlAndMockLoopback(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => panic e.ToString()
+	}
+	let port = listener.Port() as I64
+	let stopFlag = Mutex[Bool].New(false)
+	let servedCounter = Mutex[I64].New(0)
+	let srv = spawn {
+		let connTasks: List[Task[Unit]] = []
+		for {
+			match listener.Accept() {
+				.Ok(tcp) => {
+					let stop = box false
+					stopFlag.With { s =>
+						*stop = *s
+					}
+					if *stop {
+						var c = tcp
+						c.Close()
+						break
+					}
+					connTasks.Push(spawn {
+						var c = tcp
+						HandleConcurrentMockConn(var c, servedCounter)
+					})
+				}
+				.Err(_) => break
+			}
+		}
+		for ct in connTasks {
+			_ = ct.Join()
+		}
+	}
+
+	let cfg = S3Config.Minio("http://127.0.0.1:" + port.ToString(), "AKIARACE", "SECRETRACE")
+	let sharedClient = S3Client.New(cfg).WithKeepAlive(true).WithTimeoutMs(5000)
+	let errs = Mutex[List[String]].New([])
+	let listXml = "<ListBucketResult><Name>race-bkt</Name><KeyCount>2</KeyCount><MaxKeys>100</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>a&amp;b.txt</Key><LastModified>2026-12-28T00:00:00Z</LastModified><ETag>&quot;e1&quot;</ETag><Size>12</Size><StorageClass>STANDARD</StorageClass></Contents><Contents><Key>c.txt</Key><LastModified>2026-12-28T00:00:00Z</LastModified><ETag>&quot;e2&quot;</ETag><Size>34</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>"
+	let mpXml = "<CompleteMultipartUploadResult><Location>http://s3/race-bkt/mp.bin</Location><Bucket>race-bkt</Bucket><Key>mp.bin</Key><ETag>&quot;mp-ok&quot;</ETag></CompleteMultipartUploadResult>"
+	let xxeXml = #"<!DOCTYPE x [<!ENTITY e "boom">]><ListBucketResult><Name>&e;</Name></ListBucketResult>"#
+
+	let workers: List[Task[Unit]] = []
+	var w: I64 = 0
+	for w < 6 {
+		let wid = w
+		workers.Push(spawn {
+			var iter: I64 = 0
+			for iter < 12 {
+				let hdrs: Map[String, String] = [:]
+				hdrs.Set("Host", "127.0.0.1:" + port.ToString())
+				let req = SigV4Request{
+					method: "GET"
+					path: "/race-bkt/w-" + wid.ToString() + "/obj-" + iter.ToString() + ".txt"
+					query: [QueryParam.New("list-type", "2")]
+					headers: hdrs
+					payloadHash: EMPTY_SHA256_HEX
+					accessKey: cfg.accessKey
+					secretKey: cfg.secretKey
+					sessionToken: "tok-" + wid.ToString()
+					region: "us-east-1"
+					service: "s3"
+					amzDate: "20261228T120000Z"
+				}
+				match SignRequest(req) {
+					.Ok(r) => if r.signature.Len() != 64 {
+						errs.With { es => es.Push("bad sig len") }
+					}
+					.Err(e) => errs.With { es => es.Push("SignRequest: " + e.ToString()) }
+				}
+				match PresignGetAt(cfg, "race-bkt", "w-" + wid.ToString() + ".bin", 300, "20261228T120000Z") {
+					.Ok(u) => if FindSubstringFrom(u, "X-Amz-Signature=", 0) < 0 {
+						errs.With { es => es.Push("missing sig") }
+					}
+					.Err(e) => errs.With { es => es.Push("PresignGetAt: " + e.ToString()) }
+				}
+				match ParseListObjectsV2Xml(listXml) {
+					.Ok(lr) => if lr.contents.Len() != 2 || lr.contents[0].key != "a&b.txt" {
+						errs.With { es => es.Push("bad list") }
+					}
+					.Err(e) => errs.With { es => es.Push("ListXml: " + e.ToString()) }
+				}
+				match ParseCompleteMultipartUploadXml(mpXml) {
+					.Ok(mr) => if mr.etag != #""mp-ok""# {
+						errs.With { es => es.Push("bad mp") }
+					}
+					.Err(e) => errs.With { es => es.Push("MpXml: " + e.ToString()) }
+				}
+				if let .Ok(_) = ParseListObjectsV2Xml(xxeXml) {
+					errs.With { es => es.Push("XXE unexpectedly succeeded") }
+				}
+				iter += 1
+			}
+			let objKey = "w-" + wid.ToString() + ".txt"
+			if let .Err(e) = sharedClient.PutObject("race-bkt", objKey, "payload", "text/plain") {
+				errs.With { es => es.Push("PutObject: " + e.ToString()) }
+			}
+			match sharedClient.GetObject("race-bkt", objKey) {
+				.Ok(o) => if o.body != "hello-race" {
+					errs.With { es => es.Push("bad body: " + o.body) }
+				}
+				.Err(e) => errs.With { es => es.Push("GetObject: " + e.ToString()) }
+			}
+			if let .Err(e) = sharedClient.ListObjectsV2("race-bkt", "", "", 10, "") {
+				errs.With { es => es.Push("ListObjectsV2: " + e.ToString()) }
+			}
+			match MultipartUploader.Start(sharedClient, "race-bkt", "mp.bin", "application/octet-stream", 4, .None) {
+				.Ok(u) => {
+					var up = u
+					if let .Err(e) = up.WriteChunk("1234".Bytes()) {
+						errs.With { es => es.Push("WriteChunk: " + e.ToString()) }
+					}
+					match up.Finish() {
+						.Ok(done) => if done.etag != #""race-mp-done""# {
+							errs.With { es => es.Push("bad mp etag") }
+						}
+						.Err(e) => errs.With { es => es.Push("Finish: " + e.ToString()) }
+					}
+				}
+				.Err(e) => errs.With { es => es.Push("Start: " + e.ToString()) }
+			}
+		})
+		w += 1
+	}
+
+	for wk in workers {
+		_ = wk.Join()
+	}
+	sharedClient.Close()
+	t.Equal(sharedClient.IdleConnCount(), 0, "sharedClient pool empty after Close")
+
+	stopFlag.With { s =>
+		*s = true
+	}
+	if let .Ok(wakeConn) = net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
+		var wc = wakeConn
+		wc.Close()
+	}
+	_ = srv.Join()
+	listener.Close()
+
+	let errCount = box 0
+	let firstErr = box ""
+	errs.With { es =>
+		*errCount = (*es).Len()
+		if *errCount > 0 {
+			*firstErr = (*es)[0]
+		}
+	}
+	t.Equal(*errCount, 0, "concurrent race test zero errors: " + *firstErr)
+	let totalServed = box 0
+	servedCounter.With { c =>
+		*totalServed = *c
+	}
+	t.Equal(*totalServed, 36, "mock server handled all 36 concurrent S3 requests")
+}

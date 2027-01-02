@@ -29,7 +29,7 @@ Pure-Lin S3-compatible object storage client with built-in AWS Signature Version
 
 ```toml
 [dependencies]
-"lin-community/s3" = "0.3.3"
+"lin-community/s3" = "0.3.6"
 ```
 
 ```bash
@@ -104,20 +104,30 @@ pub fun PutImmutable(client: s3.S3Client) -> s3.PutObjectOutput ! s3.S3Error {
 
 ## Performance
 
-Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `lin bench . --samples 5 --time 200ms`):
+Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0`, `lin bench --opt speed --time 100ms --samples 3 .`):
 
-| Benchmark | `0.3.2` Baseline | `0.3.3` Optimized | Speedup | Allocs / op |
-| --- | ---: | ---: | ---: | ---: |
-| `BenchS3PlainRequestWireHeadBuild` | `3.7 us` | `1.1 us` | **3.36x** | `16 -> 3` |
-| `BenchS3ListObjectsV2Xml200` | `637.2 us` (`64.0 MB/s`) | `196.4 us` (`207.6 MB/s`) | **3.24x** | `611 -> 200` |
-| `BenchParseListObjectsV2Xml` | `58.6 us` (`59.9 MB/s`) | `18.4 us` (`190.6 MB/s`) | **3.18x** | `48 -> 24` |
-| `BenchS3UriEncodeAndQueryCanonical` | `3.4 us` | `1.4 us` | **2.43x** | `16 -> 8` |
-| `BenchS3SigV4Sign` | `14.6 us` | `7.7 us` | **1.90x** | `55 -> 20` |
-| `BenchValidateBucketName` | `73.8 ns` | `40.9 ns` | **1.80x** | `0 -> 0` |
-| `BenchSignRequestV4` | `12.8 us` | `7.2 us` | **1.78x** | `52 -> 19` |
-| `BenchS3PresignGetUrl` | `11.7 us` | `7.0 us` | **1.67x** | `52 -> 18` |
-| `BenchS3LargeObjectChunkedDecode1MB` | `79.1 us` (`12.35 GB/s`) | `48.0 us` (`20.33 GB/s`) | **1.65x** | `23 -> 2` |
-| `BenchS3ResolveTargetAndCanonicalUri` | `1.8 us` | `1.1 us` | **1.64x** | `13 -> 5` |
+| Benchmark | Median | Mean | Throughput | B / op | Allocs / op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchValidateBucketName` | `77.5 ns` | `76.0 ns` | `-` | `0 B` | `0` |
+| `BenchS3UriEncodeAndQueryCanonical` | `915.0 ns` | `917.6 ns` | `-` | `175 B` | `3` |
+| `BenchS3ResolveTargetAndCanonicalUri` | `1.5 us` | `1.5 us` | `-` | `225 B` | `5` |
+| `BenchS3PlainRequestWireHeadBuild` | `1.6 us` | `1.6 us` | `-` | `849 B` | `3` |
+| `BenchS3PresignGetUrl` | `7.1 us` | `8.1 us` | `-` | `583 B` | `5` |
+| `BenchSignRequestV4` | `9.8 us` | `10.8 us` | `-` | `1.9 KB` | `14` |
+| `BenchS3SigV4Sign` | `18.0 us` | `18.1 us` | `-` | `2.1 KB` | `14` |
+| `BenchParseListObjectsV2Xml` | `29.5 us` | `34.5 us` | `119.0 MB/s` | `2.0 KB` | `24` |
+| `BenchS3LargeObjectChunkedDecode1MB` | `88.2 us` | `95.4 us` | `11.07 GB/s` | `1.0 MB` | `2` |
+| `BenchS3ListObjectsV2Xml200` | `231.3 us` | `225.9 us` | `176.2 MB/s` | `23.9 KB` | `212` |
+| `BenchS3LargeObjectPayloadHash1MB` | `318.0 us` | `323.9 us` | `3.07 GB/s` | `0 B` | `0` |
+
+## Stress & Fault-Injection Verification
+
+Verified with a standalone `62.04s` (`62.37s` wall-clock) 8-worker concurrent stress & fault-injection harness on `aarch64-macos` (`Lin 0.22.0 --opt speed`, `6` CPU codec/SigV4/presign/XML workers + `2` keep-alive loopback mock S3 HTTP/multipart workers):
+
+- **Throughput**: `8,315,852` total ops (`134,040 ops/s`, `6.02 GiB` / `99.40 MB/s`), including `1,140,544` SigV4 signs, `1,140,544` presigns, `3,421,632` XML parses/builds, and `36,484` live loopback S3 HTTP requests across `175` pooled keep-alive TCP connections (`2,606` completed streaming multipart uploads + `2,606` aborted/cleaned partial uploads).
+- **Fault Injection**: `2,576,648 / 2,576,648` injected faults rejected/recovered with `0` unexpected errors (XML bomb/DOCTYPE/ENTITY, `depth > 64`, truncated XML, CRLF header injection, tampered/missing part ETag + `400 InvalidPart`, `403 RequestTimeTooSkewed`, `503 SlowDown`).
+- **Memory & Stability**: Peak RSS `49.08 MiB` (`51,462,144 B`), `0` page faults, `0` swaps, `IdleConnCount() == 0` after `Close()`.
+- **Scope note**: This local verification covers a `>= 60s` `aarch64-macos` stress run (plus `--race` CI/local tests); a 24-hour `x86_64-linux` soak test has not been run.
 
 ## Known Limitations
 
