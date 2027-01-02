@@ -1,0 +1,243 @@
+//! AWS SigV4 request/result types, signing key derivation, and canonical header/request builders.
+
+import core.sort
+import std.crypto
+
+/// Input parameters for AWS Signature Version 4 request signing.
+pub struct SigV4Request {
+	pub method: String
+	pub path: String
+	pub query: List[QueryParam]
+	pub headers: Map[String, String]
+	pub payloadHash: String
+	pub accessKey: String
+	pub secretKey: String
+	pub sessionToken: String
+	pub region: String
+	pub service: String
+	pub amzDate: String
+}
+
+/// Complete AWS SigV4 signing artifacts for inspecting, verifying, or transmitting signed requests.
+pub struct SigV4Result {
+	pub canonicalRequest: String
+	pub stringToSign: String
+	pub credentialScope: String
+	pub signedHeaders: String
+	pub signature: String
+	pub authorizationHeader: String
+	pub amzDate: String
+	pub payloadHash: String
+	pub headers: Map[String, String]
+}
+
+/// Derives the stack-allocated 32-byte AWS SigV4 signing key without intermediate heap allocations.
+fun DeriveSigningKeyArray(secretKey: String, dateStamp: String, region: String, service: String) -> Array[U8, 32] {
+	let kSecretBlock = HmacSha256KeyBlockPair("AWS4".Bytes(), secretKey.Bytes())
+	let kDate = crypto.HmacSha256(kSecretBlock.AsSlice(), dateStamp.Bytes())
+	crypto.Zeroize(kSecretBlock.AsSlice())
+	let kRegion = crypto.HmacSha256(kDate.AsSlice(), region.Bytes())
+	crypto.Zeroize(kDate.AsSlice())
+	let kService = crypto.HmacSha256(kRegion.AsSlice(), service.Bytes())
+	crypto.Zeroize(kRegion.AsSlice())
+	let signingKey = crypto.HmacSha256(kService.AsSlice(), "aws4_request".Bytes())
+	crypto.Zeroize(kService.AsSlice())
+	signingKey
+}
+
+/// Derives the 32-byte AWS SigV4 signing key (`HMAC("AWS4"+secret -> date -> region -> service -> "aws4_request")`).
+pub fun DeriveSigningKey(secretKey: String, dateStamp: String, region: String, service: String) -> List[U8] {
+	Array32ToList(DeriveSigningKeyArray(secretKey, dateStamp, region, service))
+}
+
+struct CanonHeaderEntry {
+	lowerKey: String
+	rawKey: String
+	value: String
+}
+
+fun CompareCanonHeaderEntry(a: CanonHeaderEntry, b: CanonHeaderEntry) -> I64 {
+	let c = CompareSlices(a.lowerKey.Bytes(), b.lowerKey.Bytes())
+	if c != 0 {
+		return c
+	}
+	CompareSlices(a.rawKey.Bytes(), b.rawKey.Bytes())
+}
+
+fun CompareCanonHeaderEntryOrd(a: CanonHeaderEntry, b: CanonHeaderEntry) -> Ordering {
+	let c = CompareCanonHeaderEntry(a, b)
+	if c < 0 {
+		return .Less
+	}
+	if c > 0 {
+		return .Greater
+	}
+	.Equal
+}
+
+fun BuildCanonicalHeadersFromEntries(entries: List[CanonHeaderEntry]) -> struct(String, String) {
+	let n = entries.Len()
+	if n == 0 {
+		return .("", "")
+	}
+	if n > 1 {
+		if n <= 24 {
+			var s: I64 = 1
+			for s < n {
+				let cur = entries[s]
+				var j = s - 1
+				for j >= 0 && CompareCanonHeaderEntry(entries[j], cur) > 0 {
+					entries.Set(j + 1, entries[j])
+					j -= 1
+				}
+				entries.Set(j + 1, cur)
+				s += 1
+			}
+		} else {
+			var view = entries.SubMut(0, n)
+			sort.SortBy[MutListView[CanonHeaderEntry], CanonHeaderEntry](var view, CompareCanonHeaderEntryOrd)
+		}
+	}
+	var canonCap: I64 = 0
+	var signedCap: I64 = 0
+	var ci: I64 = 0
+	for ci < n {
+		let e = entries[ci]
+		canonCap += e.lowerKey.Len() + e.value.Len() + 2
+		signedCap += e.lowerKey.Len() + 1
+		ci += 1
+	}
+	if canonCap <= 256 && signedCap <= 256 {
+		var cTmp = Array[U8, 256].Zero()
+		var sTmp = Array[U8, 256].Zero()
+		var cp: I64 = 0
+		var sp: I64 = 0
+		var i: I64 = 0
+		var emitted: I64 = 0
+		for i < n {
+			let curKey = entries[i].lowerKey
+			let curKeyBs = curKey.Bytes()
+			if emitted > 0 {
+				sTmp[sp] = b';'
+				sp += 1
+			}
+			sp = WriteSliceToArr256(var sTmp, sp, curKeyBs)
+			emitted += 1
+			cp = WriteSliceToArr256(var cTmp, cp, curKeyBs)
+			cTmp[cp] = b':'
+			cp += 1
+			cp = WriteSliceToArr256(var cTmp, cp, entries[i].value.Bytes())
+			var j = i + 1
+			for j < n && entries[j].lowerKey == curKey {
+				cTmp[cp] = b','
+				cp += 1
+				cp = WriteSliceToArr256(var cTmp, cp, entries[j].value.Bytes())
+				j += 1
+			}
+			cTmp[cp] = b'\n'
+			cp += 1
+			i = j
+		}
+		return .(String.FromBytes(cTmp.AsSlice()[0..cp]), String.FromBytes(sTmp.AsSlice()[0..sp]))
+	}
+	let canonSb = StringBuilder.WithCapacity(canonCap)
+	let signedSb = StringBuilder.WithCapacity(signedCap)
+	var i: I64 = 0
+	var emitted: I64 = 0
+	for i < n {
+		let curKey = entries[i].lowerKey
+		if emitted > 0 {
+			signedSb.AppendByte(b';')
+		}
+		signedSb.Append(curKey)
+		emitted += 1
+		canonSb.Append(curKey)
+		canonSb.AppendByte(b':')
+		canonSb.Append(entries[i].value)
+		var j = i + 1
+		for j < n && entries[j].lowerKey == curKey {
+			canonSb.AppendByte(b',')
+			canonSb.Append(entries[j].value)
+			j += 1
+		}
+		canonSb.AppendByte(b'\n')
+		i = j
+	}
+	.(canonSb.Build(), signedSb.Build())
+}
+
+fun BuildCanonicalHeaders(headers: Map[String, String]) -> struct(String, String) {
+	let entries = List[CanonHeaderEntry].WithCapacity(headers.Len())
+	for rk, rv in headers {
+		let lk = TrimSpaces(AsciiToLower(rk))
+		if lk != "" {
+			entries.Push(CanonHeaderEntry{ lowerKey: lk; rawKey: rk; value: TrimAllHeaderValue(rv) })
+		}
+	}
+	BuildCanonicalHeadersFromEntries(entries)
+}
+
+fun BuildCanonicalRequest(
+	method: String,
+	canonUri: String,
+	canonQuery: String,
+	canonHeaders: String,
+	signedHeaders: String,
+	payloadHash: String,
+) -> String {
+	let cap = method.Len() + canonUri.Len() + canonQuery.Len() + canonHeaders.Len() +
+		signedHeaders.Len() + payloadHash.Len() + 8
+	if cap <= 256 {
+		var tmp = Array[U8, 256].Zero()
+		var p = WriteSliceToArr256(var tmp, 0, method.Bytes())
+		tmp[p] = b'\n'
+		p += 1
+		p = WriteSliceToArr256(var tmp, p, canonUri.Bytes())
+		tmp[p] = b'\n'
+		p += 1
+		p = WriteSliceToArr256(var tmp, p, canonQuery.Bytes())
+		tmp[p] = b'\n'
+		p += 1
+		p = WriteSliceToArr256(var tmp, p, canonHeaders.Bytes())
+		tmp[p] = b'\n'
+		p += 1
+		p = WriteSliceToArr256(var tmp, p, signedHeaders.Bytes())
+		tmp[p] = b'\n'
+		p += 1
+		p = WriteSliceToArr256(var tmp, p, payloadHash.Bytes())
+		return String.FromBytes(tmp.AsSlice()[0..p])
+	}
+	if cap <= 512 {
+		var tmp = Array[U8, 512].Zero()
+		var p = WriteSliceToArr512(var tmp, 0, method.Bytes())
+		tmp[p] = b'\n'
+		p += 1
+		p = WriteSliceToArr512(var tmp, p, canonUri.Bytes())
+		tmp[p] = b'\n'
+		p += 1
+		p = WriteSliceToArr512(var tmp, p, canonQuery.Bytes())
+		tmp[p] = b'\n'
+		p += 1
+		p = WriteSliceToArr512(var tmp, p, canonHeaders.Bytes())
+		tmp[p] = b'\n'
+		p += 1
+		p = WriteSliceToArr512(var tmp, p, signedHeaders.Bytes())
+		tmp[p] = b'\n'
+		p += 1
+		p = WriteSliceToArr512(var tmp, p, payloadHash.Bytes())
+		return String.FromBytes(tmp.AsSlice()[0..p])
+	}
+	let crSb = StringBuilder.WithCapacity(cap)
+	crSb.Append(method)
+	crSb.AppendByte(b'\n')
+	crSb.Append(canonUri)
+	crSb.AppendByte(b'\n')
+	crSb.Append(canonQuery)
+	crSb.AppendByte(b'\n')
+	crSb.Append(canonHeaders)
+	crSb.AppendByte(b'\n')
+	crSb.Append(signedHeaders)
+	crSb.AppendByte(b'\n')
+	crSb.Append(payloadHash)
+	crSb.Build()
+}

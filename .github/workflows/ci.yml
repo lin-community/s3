@@ -53,11 +53,34 @@ jobs:
       - name: Format check
         run: lin fmt --check .
 
+      - name: Static source guards (<= 600L non-test, pure-Lin, 0 unsafe)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in src/*.lin; do
+            case "$f" in
+              *_test.lin) continue ;;
+            esac
+            lines=$(wc -l < "$f")
+            if [ "$lines" -gt 600 ]; then
+              echo "FAIL: $f has $lines lines (> 600)"
+              exit 1
+            fi
+            if grep -nE '\bunsafe\b|\bstd\.ffi\b|\bcore\.ffi\b|@Extern|@Link|//\s*TODO' "$f"; then
+              echo "FAIL: forbidden unsafe/FFI/TODO pattern in $f"
+              exit 1
+            fi
+          done
+
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run tests (--opt speed)
+        run: lin test --no-cache --opt speed -v .
 
       - name: Run tests with race detector
         if: runner.os == 'Linux'

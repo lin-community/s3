@@ -1,0 +1,368 @@
+//! RFC 3986 URI percent-encoding and AWS SigV4 canonical query string builder.
+
+import core.sort
+
+// 128-byte RFC 3986 unreserved lookup table in .rodata (1 = unreserved, 0 = must encode).
+const UNRESERVED_LUT: Slice[U8] = [
+	0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8,
+	0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8,
+	0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8,
+	0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8,
+	0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 1 as U8, 1 as U8, 0 as U8, 1 as U8, 1 as U8,
+	1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 0 as U8, 0 as U8,
+	0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8,
+	1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8,
+	1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8,
+	1 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 1 as U8, 0 as U8, 1 as U8, 1 as U8, 1 as U8,
+	1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8,
+	1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8, 1 as U8,
+	1 as U8, 1 as U8, 1 as U8, 0 as U8, 0 as U8, 0 as U8, 1 as U8, 0 as U8,
+]
+
+@NoGC
+fun IsUnreservedRfc3986(b: U8) -> Bool {
+	let idx = b as I64
+	idx < 128 && UNRESERVED_LUT[idx] != 0 as U8
+}
+
+@NoGC
+fun FindFirstUriEncodeByte(bs: Slice[U8], encodeSlash: Bool) -> I64 {
+	let n = bs.Len()
+	var i: I64 = 0
+	if encodeSlash {
+		for i < n {
+			let idx = bs[i] as I64
+			if idx >= 128 || UNRESERVED_LUT[idx] == 0 as U8 {
+				return i
+			}
+			i += 1
+		}
+	} else {
+		for i < n {
+			let b = bs[i]
+			let idx = b as I64
+			if (idx >= 128 || UNRESERVED_LUT[idx] == 0 as U8) && b != b'/' {
+				return i
+			}
+			i += 1
+		}
+	}
+	-1
+}
+
+@NoGC
+fun UriEncodeIntoArr256(
+	bs: Slice[U8],
+	firstEsc: I64,
+	encodeSlash: Bool,
+	prependSlash: Bool,
+	var out: Array[U8, 256],
+) -> I64 {
+	let n = bs.Len()
+	var o: I64 = 0
+	if prependSlash {
+		out[0] = b'/'
+		o = 1
+	}
+	var i: I64 = 0
+	for i < firstEsc {
+		out[o] = bs[i]
+		o += 1
+		i += 1
+	}
+	for i < n {
+		let b = bs[i]
+		let idx = b as I64
+		if (idx < 128 && UNRESERVED_LUT[idx] != 0 as U8) || (!encodeSlash && b == b'/') {
+			out[o] = b
+			o += 1
+		} else {
+			let v = idx
+			out[o] = b'%'
+			out[o + 1] = HEX_UPPER[(v >> 4) & 15]
+			out[o + 2] = HEX_UPPER[v & 15]
+			o += 3
+		}
+		i += 1
+	}
+	o
+}
+
+@NoGC
+fun AppendUriEncodedToArr512(var dst: Array[U8, 512], pos: I64, bs: Slice[U8], encodeSlash: Bool) -> I64 {
+	let n = bs.Len()
+	var p = pos
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		let idx = b as I64
+		if (idx < 128 && UNRESERVED_LUT[idx] != 0 as U8) || (!encodeSlash && b == b'/') {
+			dst[p] = b
+			p += 1
+		} else {
+			dst[p] = b'%'
+			dst[p + 1] = HEX_UPPER[(idx >> 4) & 15]
+			dst[p + 2] = HEX_UPPER[idx & 15]
+			p += 3
+		}
+		i += 1
+	}
+	p
+}
+
+fun AppendUriEncodedSlice(sb: StringBuilder, bs: Slice[U8], firstEsc: I64, encodeSlash: Bool) {
+	let n = bs.Len()
+	var segStart: I64 = 0
+	var i = firstEsc
+	for i < n {
+		let b = bs[i]
+		let idx = b as I64
+		if (idx >= 128 || UNRESERVED_LUT[idx] == 0 as U8) && (encodeSlash || b != b'/') {
+			if i > segStart {
+				sb.AppendSlice(bs[segStart..i])
+			}
+			let v = idx
+			sb.AppendByte(b'%')
+			sb.AppendByte(HEX_UPPER[(v >> 4) & 15])
+			sb.AppendByte(HEX_UPPER[v & 15])
+			segStart = i + 1
+		}
+		i += 1
+	}
+	if segStart < n {
+		sb.AppendSlice(bs[segStart..n])
+	}
+}
+
+/// Percent-encodes `input` per AWS SigV4 / RFC 3986 rules (uppercase `%XX`).
+///
+/// When `encodeSlash` is `false`, `'/'` characters are preserved for S3 Canonical URI paths.
+pub fun UriEncode(input: String, encodeSlash: Bool) -> String {
+	let bs = input.Bytes()
+	let first = FindFirstUriEncodeByte(bs, encodeSlash)
+	if first < 0 {
+		return input
+	}
+	if bs.Len() <= 84 {
+		var tmp = Array[U8, 256].Zero()
+		let outLen = UriEncodeIntoArr256(bs, first, encodeSlash, false, var tmp)
+		return String.FromBytes(tmp.AsSlice()[0..outLen])
+	}
+	let sb = StringBuilder.WithCapacity(bs.Len() + 16)
+	AppendUriEncodedSlice(sb, bs, first, encodeSlash)
+	sb.Build()
+}
+
+/// Canonicalizes an S3 URI path (ensuring leading `/` and RFC 3986 encoding each segment without encoding `/`).
+pub fun CanonicalUri(path: String) -> String {
+	let bs = path.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return "/"
+	}
+	if bs[0] == b'/' {
+		return UriEncode(path, false)
+	}
+	let first = FindFirstUriEncodeByte(bs, false)
+	if first < 0 {
+		if n < 256 {
+			var tmp = Array[U8, 256].Zero()
+			tmp[0] = b'/'
+			var i: I64 = 0
+			for i < n {
+				tmp[i + 1] = bs[i]
+				i += 1
+			}
+			return String.FromBytes(tmp.AsSlice()[0..n + 1])
+		}
+		let sb = StringBuilder.WithCapacity(n + 1)
+		sb.AppendByte(b'/')
+		sb.AppendSlice(bs)
+		return sb.Build()
+	}
+	if n <= 84 {
+		var tmp = Array[U8, 256].Zero()
+		let outLen = UriEncodeIntoArr256(bs, first, false, true, var tmp)
+		return String.FromBytes(tmp.AsSlice()[0..outLen])
+	}
+	let sb = StringBuilder.WithCapacity(n + 17)
+	sb.AppendByte(b'/')
+	AppendUriEncodedSlice(sb, bs, first, false)
+	sb.Build()
+}
+
+/// A single URL query parameter key-value pair.
+pub struct QueryParam {
+	pub key: String
+	pub value: String
+}
+
+def QueryParam {
+	/// Constructs a `QueryParam`.
+	pub fun New(key: String, value: String) -> QueryParam {
+		QueryParam{ key: key; value: value }
+	}
+}
+
+fun CompareQueryParam(a: QueryParam, b: QueryParam) -> I64 {
+	let cmpK = CompareSlices(a.key.Bytes(), b.key.Bytes())
+	if cmpK != 0 {
+		return cmpK
+	}
+	CompareSlices(a.value.Bytes(), b.value.Bytes())
+}
+
+fun CompareQueryParamOrd(a: QueryParam, b: QueryParam) -> Ordering {
+	let c = CompareQueryParam(a, b)
+	if c < 0 {
+		return .Less
+	}
+	if c > 0 {
+		return .Greater
+	}
+	.Equal
+}
+
+fun TryFastCanonicalQuerySmall(params: List[QueryParam]) -> ?String {
+	let n = params.Len()
+	var maxOut: I64 = 0
+	var fi: I64 = 0
+	for fi < n {
+		let kb = params[fi].key.Bytes()
+		if FindFirstUriEncodeByte(kb, true) >= 0 {
+			return .None
+		}
+		maxOut += kb.Len() + params[fi].value.Len() * 3 + 2
+		if maxOut > 512 {
+			return .None
+		}
+		fi += 1
+	}
+	var idx = Array[I64, 8].Zero()
+	var k: I64 = 0
+	for k < n {
+		idx[k] = k
+		k += 1
+	}
+	var s: I64 = 1
+	for s < n {
+		let cur = idx[s]
+		let curKey = params[cur].key.Bytes()
+		var j = s - 1
+		for j >= 0 {
+			let c = CompareSlices(params[idx[j]].key.Bytes(), curKey)
+			if c == 0 {
+				return .None
+			}
+			if c < 0 {
+				break
+			}
+			idx[j + 1] = idx[j]
+			j -= 1
+		}
+		idx[j + 1] = cur
+		s += 1
+	}
+	var tmp = Array[U8, 512].Zero()
+	var p: I64 = 0
+	k = 0
+	for k < n {
+		if k > 0 {
+			tmp[p] = b'&'
+			p += 1
+		}
+		let qp = params[idx[k]]
+		p = WriteSliceToArr512(var tmp, p, qp.key.Bytes())
+		tmp[p] = b'='
+		p += 1
+		p = AppendUriEncodedToArr512(var tmp, p, qp.value.Bytes(), true)
+		k += 1
+	}
+	.Some(String.FromBytes(tmp.AsSlice()[0..p]))
+}
+
+/// Encodes and sorts `params` into an AWS SigV4 Canonical Query String (`k1=v1&k2=v2`).
+pub fun CanonicalQueryString(params: List[QueryParam]) -> String {
+	let n = params.Len()
+	if n == 0 {
+		return ""
+	}
+	if n == 1 {
+		let ek = UriEncode(params[0].key, true)
+		let ev = UriEncode(params[0].value, true)
+		let total = ek.Len() + 1 + ev.Len()
+		if total <= 256 {
+			var tmp = Array[U8, 256].Zero()
+			var p = WriteSliceToArr256(var tmp, 0, ek.Bytes())
+			tmp[p] = b'='
+			p += 1
+			p = WriteSliceToArr256(var tmp, p, ev.Bytes())
+			return String.FromBytes(tmp.AsSlice()[0..p])
+		}
+		let sb = StringBuilder.WithCapacity(total)
+		sb.Append(ek)
+		sb.AppendByte(b'=')
+		sb.Append(ev)
+		return sb.Build()
+	}
+	if n <= 8 {
+		if let .Some(fast) = TryFastCanonicalQuerySmall(params) {
+			return fast
+		}
+	}
+	let encoded = List[QueryParam].WithCapacity(n)
+	var totalLen: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let ek = UriEncode(params[i].key, true)
+		let ev = UriEncode(params[i].value, true)
+		totalLen += ek.Len() + ev.Len() + 2
+		encoded.Push(QueryParam{ key: ek; value: ev })
+		i += 1
+	}
+	if n <= 24 {
+		var s: I64 = 1
+		for s < n {
+			let cur = encoded[s]
+			var j = s - 1
+			for j >= 0 && CompareQueryParam(encoded[j], cur) > 0 {
+				encoded.Set(j + 1, encoded[j])
+				j -= 1
+			}
+			encoded.Set(j + 1, cur)
+			s += 1
+		}
+	} else {
+		var view = encoded.SubMut(0, n)
+		sort.SortBy[MutListView[QueryParam], QueryParam](var view, CompareQueryParamOrd)
+	}
+	if totalLen <= 512 {
+		var tmp = Array[U8, 512].Zero()
+		var p: I64 = 0
+		i = 0
+		for i < n {
+			if i > 0 {
+				tmp[p] = b'&'
+				p += 1
+			}
+			p = WriteSliceToArr512(var tmp, p, encoded[i].key.Bytes())
+			tmp[p] = b'='
+			p += 1
+			p = WriteSliceToArr512(var tmp, p, encoded[i].value.Bytes())
+			i += 1
+		}
+		return String.FromBytes(tmp.AsSlice()[0..p])
+	}
+	let sb = StringBuilder.WithCapacity(totalLen)
+	i = 0
+	for i < n {
+		if i > 0 {
+			sb.AppendByte(b'&')
+		}
+		sb.Append(encoded[i].key)
+		sb.AppendByte(b'=')
+		sb.Append(encoded[i].value)
+		i += 1
+	}
+	sb.Build()
+}

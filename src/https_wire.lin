@@ -1,0 +1,210 @@
+//! HTTPS TLS keep-alive transport (`ReadTlsHttpResponseRaw`, `S3Client.DoHttpsKeepAliveRaw`, `HAS_NET`).
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.time
+import tls
+
+fun ReadTlsHttpResponseRaw(
+	var conn: tls.TlsStream,
+	initialBuf: List[U8],
+	isHead: Bool,
+	timeoutMs: I64,
+) -> struct(RawHttpResponse, List[U8]) ! S3Error {
+	let effTimeout = time.Duration.FromMillis(if timeoutMs > 0 {
+		timeoutMs
+	} else {
+		DEFAULT_TIMEOUT_MS
+	})
+	conn.SetReadTimeout(effTimeout)
+	let buf: List[U8] = []
+	if initialBuf.Len() > 0 {
+		buf.AppendSlice(initialBuf.AsSlice())
+	}
+	var st = HttpResponseParser{}
+	for {
+		if let .Some(done) = try PollHttpResponseParser(var st, buf, isHead, "HTTPS") {
+			return .Ok(done)
+		}
+		match conn.Read(HTTP_RECV_CHUNK_SIZE) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					break
+				}
+				buf.AppendSlice(chunk.AsSlice())
+			}
+			.Err(e) => {
+				if !st.headerParsed {
+					return .Err(ClassifyTransportError("HTTPS recv failed: " + e, true))
+				}
+				if st.hasContentLen || st.isChunked {
+					return .Err(ClassifyTransportError("HTTPS body recv failed: " + e, true))
+				}
+				break
+			}
+		}
+	}
+
+	if !st.headerParsed {
+		return .Err(S3Error.New(.Protocol, "HTTPS connection closed before response headers completed"))
+	}
+	if st.hasContentLen && buf.Len() - st.bodyStart < st.contentLen {
+		return .Err(S3Error.New(.Protocol, "truncated HTTPS response body"))
+	}
+	if st.isChunked && st.chunkState != 3 {
+		return .Err(S3Error.New(.Protocol, "truncated chunked HTTPS response body"))
+	}
+	let emptyLeftover: List[U8] = []
+	.Ok(.(RawHttpResponse{
+		status: st.status
+		statusText: st.statusText
+		headers: st.headers
+		lowerHeaders: st.lowerHeaders
+		body: SliceBytesToList(buf, st.bodyStart, buf.Len())
+		keepAliveOk: false
+	}, emptyLeftover))
+}
+
+fun WriteTlsRequestBody(var conn: tls.TlsStream, bodyBytes: List[U8], bodyStrOpt: ?String) -> String {
+	match bodyStrOpt {
+		.Some(s) => match conn.WriteString(s) {
+			.Ok(_) => ""
+			.Err(e) => e
+		}
+		.None => match conn.WriteAll(bodyBytes) {
+			.Ok(_) => ""
+			.Err(e) => e
+		}
+	}
+}
+
+def S3Client {
+	fun TryReusedHttpsRequest(
+		self,
+		upperMethod: String,
+		target: RequestTarget,
+		headStr: String,
+		bodyBytes: List[U8],
+		bodyStrOpt: ?String,
+		bodyLen: I64,
+		effTimeout: time.Duration,
+	) -> ?RawHttpResponse ! S3Error {
+		let pooled = match self.TakePooledTlsConn(target.host, target.port) {
+			.Some(p) => p
+			.None => return .Ok(.None)
+		}
+		var reused = pooled.conn
+		reused.SetWriteTimeout(effTimeout)
+		var writeErr = ""
+		if let .Err(e) = reused.WriteString(headStr) {
+			writeErr = e
+		} else if bodyLen > 0 {
+			writeErr = WriteTlsRequestBody(var reused, bodyBytes, bodyStrOpt)
+		}
+		if writeErr != "" {
+			reused.Close()
+			if !SafeToRetryAfterReuse(upperMethod) {
+				return .Err(ClassifyTransportError("HTTPS send failed: " + writeErr, true))
+			}
+			return .Ok(.None)
+		}
+		match ReadTlsHttpResponseRaw(var reused, pooled.leftover, upperMethod == "HEAD", self.timeoutMs) {
+			.Ok(pair) => {
+				if pair.0.keepAliveOk {
+					self.PutPooledTlsConn(PooledTlsConn{
+						host: target.host
+						port: target.port
+						conn: reused
+						leftover: pair.1
+					})
+				} else {
+					reused.Close()
+				}
+				.Ok(.Some(pair.0))
+			}
+			.Err(e) => {
+				reused.Close()
+				if !SafeToRetryAfterReuse(upperMethod) {
+					return .Err(e)
+				}
+				.Ok(.None)
+			}
+		}
+	}
+
+	fun DoHttpsKeepAliveRaw(
+		self,
+		upperMethod: String,
+		target: RequestTarget,
+		reqTarget: String,
+		signedHeaders: Map[String, String],
+		bodyBytes: List[U8],
+		bodyStrOpt: ?String,
+		bodyLen: I64,
+	) -> RawHttpResponse ! S3Error {
+		let headStr = BuildPlainHttpHeadWire(upperMethod, reqTarget, signedHeaders, bodyLen, self.keepAlive)
+		let effMs = if self.timeoutMs > 0 {
+			self.timeoutMs
+		} else {
+			DEFAULT_TIMEOUT_MS
+		}
+		let effTimeout = time.Duration.FromMillis(effMs)
+
+		if self.keepAlive {
+			if let .Some(resp) = try self.TryReusedHttpsRequest(upperMethod, target, headStr, bodyBytes, bodyStrOpt, bodyLen, effTimeout) {
+				return .Ok(resp)
+			}
+		}
+
+		var tlsCfg = tls.TlsClientConfig.Default()
+		tlsCfg.serverName = target.host
+		tlsCfg.alpnProtocols = ["http/1.1"]
+		tlsCfg.readTimeoutMs = effMs
+		tlsCfg.writeTimeoutMs = effMs
+		if self.config.rootCaPem != "" {
+			match tlsCfg.AddRootCaPemTyped(self.config.rootCaPem) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(S3Error.New(.InvalidInput, "invalid TLS root CA PEM: " + e.ToString()))
+			}
+		} else {
+			tlsCfg.rootCas = tls.LoadSystemRootCas()
+		}
+
+		var conn = match tls.TlsClient.Connect(target.host, target.port, tlsCfg) {
+			.Ok(s) => s
+			.Err(e) => return .Err(ClassifyTransportError("HTTPS request failed: " + e, true))
+		}
+		conn.SetWriteTimeout(effTimeout)
+		if let .Err(e) = conn.WriteString(headStr) {
+			conn.Close()
+			return .Err(ClassifyTransportError("HTTPS send failed: " + e, true))
+		}
+		if bodyLen > 0 {
+			let bodyErr = WriteTlsRequestBody(var conn, bodyBytes, bodyStrOpt)
+			if bodyErr != "" {
+				conn.Close()
+				return .Err(ClassifyTransportError("HTTPS body send failed: " + bodyErr, true))
+			}
+		}
+		let emptyInit: List[U8] = []
+		match ReadTlsHttpResponseRaw(var conn, emptyInit, upperMethod == "HEAD", self.timeoutMs) {
+			.Ok(pair) => {
+				if self.keepAlive && pair.0.keepAliveOk {
+					self.PutPooledTlsConn(PooledTlsConn{
+						host: target.host
+						port: target.port
+						conn: conn
+						leftover: pair.1
+					})
+				} else {
+					conn.Close()
+				}
+				.Ok(pair.0)
+			}
+			.Err(e) => {
+				conn.Close()
+				.Err(e)
+			}
+		}
+	}
+}

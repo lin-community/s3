@@ -1,0 +1,302 @@
+//! S3 XML response types and XML entity unescaping / element text extraction.
+
+const MAX_XML_BYTES: I64 = 16777216
+const MAX_XML_DEPTH: I64 = 64
+
+/// Metadata for a single object returned by S3 `ListObjectsV2`.
+pub struct ObjectInfo {
+	pub key: String
+	pub lastModified: String
+	pub etag: String
+	pub size: I64
+	pub storageClass: String
+}
+
+/// Parsed response for S3 `ListObjectsV2` (`<ListBucketResult>`).
+pub struct ListObjectsResult {
+	pub name: String
+	pub prefix: String
+	pub delimiter: String
+	pub keyCount: I64
+	pub maxKeys: I64
+	pub isTruncated: Bool
+	pub continuationToken: String
+	pub nextContinuationToken: String
+	pub contents: List[ObjectInfo]
+	pub commonPrefixes: List[String]
+}
+
+@NoGC
+fun IsValidXmlCodePoint(cp: I64) -> Bool {
+	cp == 0x09 || cp == 0x0A || cp == 0x0D || (cp >= 0x20 && cp <= 0xD7FF) ||
+		(cp >= 0xE000 && cp <= 0xFFFD) || (cp >= 0x10000 && cp <= 0x10FFFF)
+}
+
+fun AppendUtf8CodePoint(sb: StringBuilder, cp: I64) {
+	if !IsValidXmlCodePoint(cp) {
+		return
+	}
+	if cp <= 0x7F {
+		sb.AppendByte(cp as U8)
+	} else if cp <= 0x7FF {
+		sb.AppendByte((0xC0 | (cp >> 6)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
+	} else if cp <= 0xFFFF {
+		sb.AppendByte((0xE0 | (cp >> 12)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
+	} else if cp <= 0x10FFFF {
+		sb.AppendByte((0xF0 | (cp >> 18)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 12) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
+	}
+}
+
+fun ParseHexI64(s: String) -> ?I64 {
+	let v = ParseHexSlice(s.Bytes(), 0, s.Len())
+	if v < 0 { .None } else { .Some(v) }
+}
+
+@NoGC
+fun DecodeXmlEntityCodePoint(bs: Slice[U8], entStart: I64, semi: I64) -> I64 {
+	let entLen = semi - entStart
+	let c0 = bs[entStart]
+	if entLen == 4 {
+		if c0 == b'q' && bs[entStart + 1] == b'u' && bs[entStart + 2] == b'o' && bs[entStart + 3] == b't' {
+			return b'"' as I64
+		}
+		if c0 == b'a' && bs[entStart + 1] == b'p' && bs[entStart + 2] == b'o' && bs[entStart + 3] == b's' {
+			return b'\'' as I64
+		}
+	} else if entLen == 3 {
+		if c0 == b'a' && bs[entStart + 1] == b'm' && bs[entStart + 2] == b'p' {
+			return b'&' as I64
+		}
+	} else if entLen == 2 {
+		if bs[entStart + 1] == b't' {
+			if c0 == b'l' {
+				return b'<' as I64
+			}
+			if c0 == b'g' {
+				return b'>' as I64
+			}
+		}
+	}
+	if entLen >= 2 && c0 == b'#' {
+		let cp = if bs[entStart + 1] == b'x' || bs[entStart + 1] == b'X' {
+			ParseHexSlice(bs, entStart + 2, semi)
+		} else {
+			ParseUnsignedDecimalSlice(bs, entStart + 1, semi)
+		}
+		if cp >= 0 && IsValidXmlCodePoint(cp) {
+			return cp
+		}
+	}
+	-1
+}
+
+@NoGC
+fun WriteCodePointToArr64(var out: Array[U8, 64], pos: I64, cp: I64) -> I64 {
+	if cp <= 0x7F {
+		out[pos] = cp as U8
+		return pos + 1
+	}
+	if cp <= 0x7FF {
+		out[pos] = (0xC0 | (cp >> 6)) as U8
+		out[pos + 1] = (0x80 | (cp & 0x3F)) as U8
+		return pos + 2
+	}
+	if cp <= 0xFFFF {
+		out[pos] = (0xE0 | (cp >> 12)) as U8
+		out[pos + 1] = (0x80 | ((cp >> 6) & 0x3F)) as U8
+		out[pos + 2] = (0x80 | (cp & 0x3F)) as U8
+		return pos + 3
+	}
+	out[pos] = (0xF0 | (cp >> 18)) as U8
+	out[pos + 1] = (0x80 | ((cp >> 12) & 0x3F)) as U8
+	out[pos + 2] = (0x80 | ((cp >> 6) & 0x3F)) as U8
+	out[pos + 3] = (0x80 | (cp & 0x3F)) as U8
+	pos + 4
+}
+
+@NoGC
+fun WriteCodePointToArr256(var out: Array[U8, 256], pos: I64, cp: I64) -> I64 {
+	if cp <= 0x7F {
+		out[pos] = cp as U8
+		return pos + 1
+	}
+	if cp <= 0x7FF {
+		out[pos] = (0xC0 | (cp >> 6)) as U8
+		out[pos + 1] = (0x80 | (cp & 0x3F)) as U8
+		return pos + 2
+	}
+	if cp <= 0xFFFF {
+		out[pos] = (0xE0 | (cp >> 12)) as U8
+		out[pos + 1] = (0x80 | ((cp >> 6) & 0x3F)) as U8
+		out[pos + 2] = (0x80 | (cp & 0x3F)) as U8
+		return pos + 3
+	}
+	out[pos] = (0xF0 | (cp >> 18)) as U8
+	out[pos + 1] = (0x80 | ((cp >> 12) & 0x3F)) as U8
+	out[pos + 2] = (0x80 | ((cp >> 6) & 0x3F)) as U8
+	out[pos + 3] = (0x80 | (cp & 0x3F)) as U8
+	pos + 4
+}
+
+@NoGC
+fun XmlUnescapeIntoArr64(bs: Slice[U8], start: I64, end: I64, firstAmp: I64, var out: Array[U8, 64]) -> I64 {
+	var o: I64 = 0
+	var i = start
+	for i < firstAmp {
+		out[o] = bs[i]
+		o += 1
+		i += 1
+	}
+	for i < end {
+		let b = bs[i]
+		if b == b'&' {
+			let semiLimit = if i + 13 < end { i + 13 } else { end }
+			let semi = FindByteSlice(bs, b';', i + 1, semiLimit)
+			if semi > i + 1 {
+				let cp = DecodeXmlEntityCodePoint(bs, i + 1, semi)
+				if cp >= 0 {
+					o = WriteCodePointToArr64(var out, o, cp)
+					i = semi + 1
+					continue
+				}
+			}
+		}
+		out[o] = b
+		o += 1
+		i += 1
+	}
+	o
+}
+
+@NoGC
+fun XmlUnescapeIntoArr256(bs: Slice[U8], start: I64, end: I64, firstAmp: I64, var out: Array[U8, 256]) -> I64 {
+	var o: I64 = 0
+	var i = start
+	for i < firstAmp {
+		out[o] = bs[i]
+		o += 1
+		i += 1
+	}
+	for i < end {
+		let b = bs[i]
+		if b == b'&' {
+			let semiLimit = if i + 13 < end { i + 13 } else { end }
+			let semi = FindByteSlice(bs, b';', i + 1, semiLimit)
+			if semi > i + 1 {
+				let cp = DecodeXmlEntityCodePoint(bs, i + 1, semi)
+				if cp >= 0 {
+					o = WriteCodePointToArr256(var out, o, cp)
+					i = semi + 1
+					continue
+				}
+			}
+		}
+		out[o] = b
+		o += 1
+		i += 1
+	}
+	o
+}
+
+fun XmlUnescapeRange(s: String, start: I64, end: I64) -> String {
+	if end <= start {
+		return ""
+	}
+	let bs = s.Bytes()
+	let firstAmp = FindByteSlice(bs, b'&', start, end)
+	if firstAmp < 0 {
+		return s[start..end]
+	}
+	let spanLen = end - start
+	if spanLen <= 64 {
+		var tmp = Array[U8, 64].Zero()
+		let outLen = XmlUnescapeIntoArr64(bs, start, end, firstAmp, var tmp)
+		return String.FromBytes(tmp.AsSlice()[0..outLen])
+	}
+	if spanLen <= 256 {
+		var tmp = Array[U8, 256].Zero()
+		let outLen = XmlUnescapeIntoArr256(bs, start, end, firstAmp, var tmp)
+		return String.FromBytes(tmp.AsSlice()[0..outLen])
+	}
+	let sb = StringBuilder.WithCapacity(spanLen)
+	var segStart = start
+	var i = firstAmp
+	for i < end {
+		if bs[i] == b'&' {
+			let semiLimit = if i + 13 < end { i + 13 } else { end }
+			let semi = FindByteSlice(bs, b';', i + 1, semiLimit)
+			if semi > i + 1 {
+				let cp = DecodeXmlEntityCodePoint(bs, i + 1, semi)
+				if cp >= 0 {
+					if i > segStart {
+						sb.AppendSlice(bs[segStart..i])
+					}
+					AppendUtf8CodePoint(sb, cp)
+					i = semi + 1
+					segStart = i
+					continue
+				}
+			}
+		}
+		i += 1
+	}
+	if segStart < end {
+		sb.AppendSlice(bs[segStart..end])
+	}
+	sb.Build()
+}
+
+/// Unescapes standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#NN;`, `&#xHH;`).
+pub fun XmlUnescape(s: String) -> String {
+	XmlUnescapeRange(s, 0, s.Len())
+}
+
+/// Extracts and unescapes the text content of a validated XML element span, preserving CDATA verbatim.
+fun ExtractXmlElementText(xml: String, start: I64, end: I64) -> String {
+	if end <= start {
+		return ""
+	}
+	let bs = xml.Bytes()
+	if FindByteSlice(bs, b'<', start, end) < 0 {
+		return XmlUnescapeRange(xml, start, end)
+	}
+	let sb = StringBuilder.WithCapacity(end - start)
+	var pos = start
+	for pos < end {
+		let lt = FindByteSlice(bs, b'<', pos, end)
+		if lt < 0 {
+			sb.Append(XmlUnescapeRange(xml, pos, end))
+			break
+		}
+		if lt > pos {
+			sb.Append(XmlUnescapeRange(xml, pos, lt))
+		}
+		if IsCdataStart(bs, lt, end) {
+			let cdEnd = FindCdataEndNoNul(bs, lt + 9, end)
+			if cdEnd < 0 || cdEnd + 3 > end {
+				break
+			}
+			sb.AppendSlice(bs[lt + 9..cdEnd])
+			pos = cdEnd + 3
+		} else if IsCommentStart(bs, lt, end) {
+			let cEnd = FindCommentEndNoNul(bs, lt + 4, end)
+			if cEnd < 0 || cEnd + 3 > end {
+				break
+			}
+			pos = cEnd + 3
+		} else {
+			let gt = FindTagCloseGtSlice(bs, lt + 1, end)
+			if gt < 0 {
+				break
+			}
+			pos = gt + 1
+		}
+	}
+	sb.Build()
+}

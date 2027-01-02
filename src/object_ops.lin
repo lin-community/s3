@@ -1,14 +1,8 @@
 @file:When(BuildTarget.HAS_NET)
 
 import std.http
-
-import std.io
-
 import std.net
-
 import std.time
-
-import tls
 
 def S3Client {
 	fun DoSignedRequestRaw(

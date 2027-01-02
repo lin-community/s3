@@ -1,0 +1,161 @@
+//! Single-pass XML element cursor (`XmlElementSpan`, `NextXmlElement`, `FindRootXmlElement`)
+//! used by multipart XML response parsers.
+
+struct XmlElementSpan {
+	name: String
+	innerStart: I64
+	innerEnd: I64
+	nextPos: I64
+}
+
+fun SkipSpecialTagSpan(xml: String, lt: I64, limit: I64) -> I64 {
+	let c1 = xml.ByteAt(lt + 1)
+	if c1 == b'?' {
+		let pEnd = FindSubstringFrom(xml, "?>", lt + 2)
+		if pEnd < 0 || pEnd + 2 > limit {
+			return -1
+		}
+		return pEnd + 2
+	}
+	if lt + 4 <= limit && xml[lt..lt + 4] == "<!--" {
+		let cEnd = FindSubstringFrom(xml, "-->", lt + 4)
+		if cEnd < 0 || cEnd + 3 > limit {
+			return -1
+		}
+		return cEnd + 3
+	}
+	if lt + 9 <= limit && xml[lt..lt + 9] == "<![CDATA[" {
+		let cdEnd = FindSubstringFrom(xml, "]]>", lt + 9)
+		if cdEnd < 0 || cdEnd + 3 > limit {
+			return -1
+		}
+		return cdEnd + 3
+	}
+	-1
+}
+
+fun FindMatchingElementClose(xml: String, name: String, innerStart: I64, limit: I64) -> ?XmlElementSpan {
+	var scan = innerStart
+	var depth: I64 = 1
+	for scan < limit {
+		let nextLt = FindByteFrom(xml, b'<', scan, limit)
+		if nextLt < 0 || nextLt + 1 >= limit {
+			return .None
+		}
+		let c1 = xml.ByteAt(nextLt + 1)
+		if c1 == b'!' || c1 == b'?' {
+			let after = SkipSpecialTagSpan(xml, nextLt, limit)
+			if after < 0 {
+				return .None
+			}
+			scan = after
+			continue
+		}
+		if c1 == b'/' {
+			var closeNameEnd = nextLt + 2
+			for closeNameEnd < limit && !IsXmlNameDelimiter(xml.ByteAt(closeNameEnd)) {
+				closeNameEnd += 1
+			}
+			let closeGt = FindByteFrom(xml, b'>', closeNameEnd, limit)
+			if closeGt < 0 {
+				return .None
+			}
+			if closeNameEnd - (nextLt + 2) == name.Len() && xml[nextLt + 2..closeNameEnd] == name {
+				depth -= 1
+				if depth == 0 {
+					return .Some(XmlElementSpan{
+						name: name
+						innerStart: innerStart
+						innerEnd: nextLt
+						nextPos: closeGt + 1
+					})
+				}
+			}
+			scan = closeGt + 1
+			continue
+		}
+		var openNameEnd = nextLt + 1
+		for openNameEnd < limit && !IsXmlNameDelimiter(xml.ByteAt(openNameEnd)) {
+			openNameEnd += 1
+		}
+		let openGt = FindTagCloseGt(xml, openNameEnd, limit)
+		if openGt < 0 {
+			return .None
+		}
+		let selfClosing = openGt > openNameEnd && xml.ByteAt(openGt - 1) == b'/'
+		if !selfClosing && openNameEnd - (nextLt + 1) == name.Len() && xml[nextLt + 1..openNameEnd] == name {
+			depth += 1
+			if depth > MAX_XML_DEPTH {
+				return .None
+			}
+		}
+		scan = openGt + 1
+	}
+	.None
+}
+
+/// Scans the next XML element starting at or after `fromPos` within `[fromPos, limit)`.
+/// Handles comments (`<!-- ... -->`), processing instructions (`<? ... ?>`), CDATA, self-closing tags,
+/// and nested elements with the same tag name.
+fun NextXmlElement(xml: String, fromPos: I64, limit: I64) -> ?XmlElementSpan {
+	var pos = fromPos
+	for pos < limit {
+		let lt = FindByteFrom(xml, b'<', pos, limit)
+		if lt < 0 || lt + 1 >= limit {
+			return .None
+		}
+		let nextCh = xml.ByteAt(lt + 1)
+		if nextCh == b'?' || nextCh == b'!' {
+			let after = SkipSpecialTagSpan(xml, lt, limit)
+			if after < 0 {
+				return .None
+			}
+			pos = after
+			continue
+		}
+		if nextCh == b'/' {
+			return .None
+		}
+
+		var nameEnd = lt + 1
+		for nameEnd < limit && !IsXmlNameDelimiter(xml.ByteAt(nameEnd)) {
+			nameEnd += 1
+		}
+		if nameEnd == lt + 1 {
+			pos = lt + 1
+			continue
+		}
+		let name = xml[lt + 1..nameEnd]
+		let gt = FindTagCloseGt(xml, nameEnd, limit)
+		if gt < 0 {
+			return .None
+		}
+		if gt > nameEnd && xml.ByteAt(gt - 1) == b'/' {
+			return .Some(XmlElementSpan{
+				name: name
+				innerStart: gt
+				innerEnd: gt
+				nextPos: gt + 1
+			})
+		}
+		return FindMatchingElementClose(xml, name, gt + 1, limit)
+	}
+	.None
+}
+
+fun FindRootXmlElement(xml: String, rootTag: String) -> ?XmlElementSpan {
+	var pos: I64 = 0
+	let n = xml.Len()
+	for pos < n {
+		match NextXmlElement(xml, pos, n) {
+			.Some(el) => {
+				if el.name == rootTag {
+					return .Some(el)
+				}
+				pos = el.nextPos
+			}
+			.None => return .None
+		}
+	}
+	.None
+}

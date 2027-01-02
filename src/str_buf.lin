@@ -1,0 +1,247 @@
+//! ASCII string case/trim/sort helpers and `@NoGC` stack-array writers.
+
+import core.sort
+
+@NoGC
+fun AsciiToLowerIntoArr64(bs: Slice[U8], first: I64, var out: Array[U8, 64]) -> I64 {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < first {
+		out[i] = bs[i]
+		i += 1
+	}
+	for i < n {
+		let b = bs[i]
+		out[i] = if b >= b'A' && b <= b'Z' {
+			b + 32 as U8
+		} else {
+			b
+		}
+		i += 1
+	}
+	n
+}
+
+fun AsciiToLower(s: String) -> String {
+	let bs = s.Bytes()
+	let first = FindFirstUpperByte(bs)
+	if first < 0 {
+		return s
+	}
+	let n = bs.Len()
+	if n <= 64 {
+		var tmp = Array[U8, 64].Zero()
+		let outLen = AsciiToLowerIntoArr64(bs, first, var tmp)
+		return String.FromBytes(tmp.AsSlice()[0..outLen])
+	}
+	let sb = StringBuilder.WithCapacity(n)
+	if first > 0 {
+		sb.AppendSlice(bs[0..first])
+	}
+	var i = first
+	for i < n {
+		let b = bs[i]
+		if b >= b'A' && b <= b'Z' {
+			sb.AppendByte(b + 32 as U8)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun AsciiToUpper(s: String) -> String {
+	let bs = s.Bytes()
+	let first = FindFirstLowerByte(bs)
+	if first < 0 {
+		return s
+	}
+	let n = bs.Len()
+	let sb = StringBuilder.WithCapacity(n)
+	if first > 0 {
+		sb.AppendSlice(bs[0..first])
+	}
+	var i = first
+	for i < n {
+		let b = bs[i]
+		if b >= b'a' && b <= b'z' {
+			sb.AppendByte(b - 32 as U8)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun TrimSpaces(s: String) -> String {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	let a = FindTrimStart(bs, 0, n)
+	let b = FindTrimEnd(bs, a, n)
+	if a == 0 && b == n {
+		return s
+	}
+	s[a..b]
+}
+
+/// AWS SigV4 Trimall: trims leading/trailing spaces and collapses sequential internal whitespace to a single space.
+fun TrimAllHeaderValue(s: String) -> String {
+	let t = TrimSpaces(s)
+	let bs = t.Bytes()
+	if !NeedsTrimAllCollapse(bs) {
+		return t
+	}
+	let n = bs.Len()
+	let sb = StringBuilder.WithCapacity(n)
+	var prevSpace = false
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b' ' || b == b'\t' {
+			if !prevSpace {
+				sb.AppendByte(b' ')
+				prevSpace = true
+			}
+		} else {
+			sb.AppendByte(b)
+			prevSpace = false
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun CompareStrings(a: String, b: String) -> I64 {
+	CompareSlices(a.Bytes(), b.Bytes())
+}
+
+fun CompareStringsOrd(a: String, b: String) -> Ordering {
+	let c = CompareStrings(a, b)
+	if c < 0 {
+		return .Less
+	}
+	if c > 0 {
+		return .Greater
+	}
+	.Equal
+}
+
+fun SortStrings(items: List[String]) -> List[String] {
+	let n = items.Len()
+	let out = List[String].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(items[i])
+		i += 1
+	}
+	if n > 1 {
+		if n <= 24 {
+			var s: I64 = 1
+			for s < n {
+				let cur = out[s]
+				var j = s - 1
+				for j >= 0 && CompareSlices(out[j].Bytes(), cur.Bytes()) > 0 {
+					out.Set(j + 1, out[j])
+					j -= 1
+				}
+				out.Set(j + 1, cur)
+				s += 1
+			}
+		} else {
+			var view = out.SubMut(0, n)
+			sort.SortBy[MutListView[String], String](var view, CompareStringsOrd)
+		}
+	}
+	out
+}
+
+@NoGC
+fun WriteSliceToArr256(var dst: Array[U8, 256], pos: I64, src: Slice[U8]) -> I64 {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		dst[pos + i] = src[i]
+		i += 1
+	}
+	pos + n
+}
+
+@NoGC
+fun WriteSliceToArr512(var dst: Array[U8, 512], pos: I64, src: Slice[U8]) -> I64 {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		dst[pos + i] = src[i]
+		i += 1
+	}
+	pos + n
+}
+
+@NoGC
+fun WriteSliceToArr1024(var dst: Array[U8, 1024], pos: I64, src: Slice[U8]) -> I64 {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		dst[pos + i] = src[i]
+		i += 1
+	}
+	pos + n
+}
+
+@NoGC
+fun WriteI64ToArr512(var dst: Array[U8, 512], pos: I64, value: I64) -> I64 {
+	if value == 0 {
+		dst[pos] = b'0'
+		return pos + 1
+	}
+	var v = value
+	var p = pos
+	if v < 0 {
+		dst[p] = b'-'
+		p += 1
+		v = -v
+	}
+	var digits = Array[U8, 24].Zero()
+	var dn: I64 = 0
+	for v > 0 {
+		digits[dn] = (b'0' as I64 + v % 10) as U8
+		dn += 1
+		v = v / 10
+	}
+	for dn > 0 {
+		dn -= 1
+		dst[p] = digits[dn]
+		p += 1
+	}
+	p
+}
+
+@NoGC
+fun WriteI64ToArr1024(var dst: Array[U8, 1024], pos: I64, value: I64) -> I64 {
+	if value == 0 {
+		dst[pos] = b'0'
+		return pos + 1
+	}
+	var v = value
+	var p = pos
+	if v < 0 {
+		dst[p] = b'-'
+		p += 1
+		v = -v
+	}
+	var digits = Array[U8, 24].Zero()
+	var dn: I64 = 0
+	for v > 0 {
+		digits[dn] = (b'0' as I64 + v % 10) as U8
+		dn += 1
+		v = v / 10
+	}
+	for dn > 0 {
+		dn -= 1
+		dst[p] = digits[dn]
+		p += 1
+	}
+	p
+}

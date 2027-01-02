@@ -1,0 +1,406 @@
+//! Fail-closed input validation for S3 buckets, object keys, HTTP methods,
+//! headers, SigV4 timestamps, and credential fields.
+
+@NoGC
+fun IsHeaderTokenChar(b: U8) -> Bool {
+	if b >= b'a' && b <= b'z' {
+		return true
+	}
+	if b >= b'A' && b <= b'Z' {
+		return true
+	}
+	if b >= b'0' && b <= b'9' {
+		return true
+	}
+	if b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' ||
+			b == b'*' || b == b'+' || b == b'-' || b == b'.' {
+		return true
+	}
+	b == b'^' || b == b'_' || b == 96 as U8 || b == b'|' || b == b'~'
+}
+
+@NoGC
+fun IsValidHeaderNameSlice(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	if n == 0 {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		if !IsHeaderTokenChar(bs[i]) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+// 0 = valid, 1 = CRLF/NUL, 2 = control char
+@NoGC
+fun ValidateHeaderValueCode(bs: Slice[U8]) -> I64 {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'\r' || b == b'\n' || b == 0 as U8 {
+			return 1
+		}
+		if (b < 0x20 as U8 && b != b'\t') || b == 0x7F as U8 {
+			return 2
+		}
+		i += 1
+	}
+	0
+}
+
+fun ValidateRequestHeaderName(name: String) -> Unit ! S3Error {
+	if name.Len() == 0 {
+		return .Err(S3Error.New(.InvalidInput, "invalid request header name: empty"))
+	}
+	if !IsValidHeaderNameSlice(name.Bytes()) {
+		return .Err(S3Error.New(.InvalidInput, "invalid request header name: CRLF/NUL or illegal token character"))
+	}
+	.Ok(.())
+}
+
+fun ValidateRequestHeaderValue(name: String, value: String) -> Unit ! S3Error {
+	let code = ValidateHeaderValueCode(value.Bytes())
+	if code == 1 {
+		return .Err(S3Error.New(.InvalidInput, "invalid request header value for \"" + name + "\": CRLF/NUL injection rejected"))
+	}
+	if code == 2 {
+		return .Err(S3Error.New(.InvalidInput, "invalid request header value for \"" + name + "\": control character rejected"))
+	}
+	.Ok(.())
+}
+
+/// Validates every request header name and value before signing or transmission.
+fun ValidateRequestHeaders(headers: Map[String, String]) -> Unit ! S3Error {
+	for k, v in headers {
+		try ValidateRequestHeaderName(k)
+		try ValidateRequestHeaderValue(k, v)
+	}
+	.Ok(.())
+}
+
+/// Validates an HTTP method as a non-empty RFC 9110 token, rejecting whitespace,
+/// CR/LF, control characters, and delimiter characters before signing or sending.
+fun ValidateHttpMethod(method: String) -> String ! S3Error {
+	if method == "GET" || method == "PUT" || method == "POST" || method == "HEAD" || method == "DELETE" {
+		return .Ok(method)
+	}
+	if method.Len() == 0 {
+		return .Err(S3Error.New(.InvalidInput, "invalid HTTP method: empty"))
+	}
+	if !IsValidHeaderNameSlice(method.Bytes()) {
+		return .Err(S3Error.New(
+			.InvalidInput,
+			"invalid HTTP method: whitespace, CRLF, control character, or illegal token character",
+		))
+	}
+	.Ok(AsciiToUpper(method))
+}
+
+@NoGC
+fun IsValidScopeTokenSlice(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	if n == 0 {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'-' || b == b'_' || b == b'.'
+		if !ok {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun ValidateSigV4ScopeToken(label: String, value: String) -> Unit ! S3Error {
+	if value.Len() == 0 {
+		return .Err(S3Error.New(.InvalidInput, "invalid " + label + ": must not be empty"))
+	}
+	if !IsValidScopeTokenSlice(value.Bytes()) {
+		return .Err(S3Error.New(.InvalidInput, "invalid " + label + ": illegal character or CRLF/NUL rejected"))
+	}
+	.Ok(.())
+}
+
+@NoGC
+fun IsValidAccessKeySlice(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	if n == 0 {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b <= 0x20 as U8 || b == 0x7F as U8 || b == b'/' || b == b',' {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun ValidateAccessKey(accessKey: String) -> Unit ! S3Error {
+	if accessKey.Len() == 0 {
+		return .Err(S3Error.New(.InvalidInput, "invalid accessKey: must not be empty"))
+	}
+	if !IsValidAccessKeySlice(accessKey.Bytes()) {
+		return .Err(S3Error.New(.InvalidInput, "invalid accessKey: whitespace, delimiter, or control character rejected"))
+	}
+	.Ok(.())
+}
+
+@NoGC
+fun IsValidSessionTokenSlice(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b < 0x20 as U8 || b == 0x7F as U8 {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun ValidateSessionToken(token: String) -> Unit ! S3Error {
+	if !IsValidSessionTokenSlice(token.Bytes()) {
+		return .Err(S3Error.New(.InvalidInput, "invalid sessionToken: control character or CRLF/NUL rejected"))
+	}
+	.Ok(.())
+}
+
+@NoGC
+fun IsValidPayloadHashSlice(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b <= 0x20 as U8 || b == 0x7F as U8 {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun ValidatePayloadHash(payloadHash: String) -> Unit ! S3Error {
+	if payloadHash == EMPTY_SHA256_HEX || payloadHash == UNSIGNED_PAYLOAD {
+		return .Ok(.())
+	}
+	if !IsValidPayloadHashSlice(payloadHash.Bytes()) {
+		return .Err(S3Error.New(.InvalidInput, "invalid payloadHash: whitespace or control character rejected"))
+	}
+	.Ok(.())
+}
+
+// 0 = valid, 1 = too long, 2 = control char, 3 = traversal '..'
+@NoGC
+fun ValidateObjectKeyCode(bs: Slice[U8]) -> I64 {
+	let n = bs.Len()
+	if n == 0 {
+		return 0
+	}
+	if n > MAX_OBJECT_KEY_BYTES {
+		return 1
+	}
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		let atEnd = i == n
+		let b = if atEnd { b'/' } else { bs[i] }
+		if !atEnd && (b < 0x20 as U8 || b == 0x7F as U8) {
+			return 2
+		}
+		if atEnd || b == b'/' || b == b'\\' {
+			if i - segStart == 2 && bs[segStart] == b'.' && bs[segStart + 1] == b'.' {
+				return 3
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+	0
+}
+
+fun ValidateObjectKey(key: String) -> Unit ! S3Error {
+	let code = ValidateObjectKeyCode(key.Bytes())
+	if code == 0 {
+		return .Ok(.())
+	}
+	if code == 1 {
+		return .Err(S3Error.New(.InvalidInput, "invalid object key: exceeds 1024 bytes"))
+	}
+	if code == 2 {
+		return .Err(S3Error.New(.InvalidInput, "invalid object key: control character or CRLF/NUL rejected"))
+	}
+	.Err(S3Error.New(.InvalidInput, "invalid object key: path traversal segment '..' rejected"))
+}
+
+// 0 = valid, 1 = format, 2 = digits, 3 = calendar range
+@NoGC
+fun ValidateAmzDateCode(bs: Slice[U8]) -> I64 {
+	if bs.Len() != 16 || bs[8] != b'T' || bs[15] != b'Z' {
+		return 1
+	}
+	var i: I64 = 0
+	for i < 15 {
+		if i != 8 {
+			let b = bs[i]
+			if b < b'0' || b > b'9' {
+				return 2
+			}
+		}
+		i += 1
+	}
+	let year = ParseFourDigitsSlice(bs, 0)
+	let month = ParseTwoDigitsSlice(bs, 4)
+	let day = ParseTwoDigitsSlice(bs, 6)
+	let hour = ParseTwoDigitsSlice(bs, 9)
+	let minute = ParseTwoDigitsSlice(bs, 11)
+	let second = ParseTwoDigitsSlice(bs, 13)
+	let maxDay = DaysInMonth(year, month)
+	if month < 1 || month > 12 || day < 1 || day > maxDay || hour > 23 || minute > 59 || second > 59 {
+		return 3
+	}
+	0
+}
+
+fun ValidateAmzDate(amzDate: String) -> Unit ! S3Error {
+	let code = ValidateAmzDateCode(amzDate.Bytes())
+	if code == 0 {
+		return .Ok(.())
+	}
+	if code == 1 {
+		return .Err(S3Error.New(.InvalidInput, "invalid amzDate format (expected YYYYMMDDTHHMMSSZ): " + amzDate))
+	}
+	if code == 2 {
+		return .Err(S3Error.New(.InvalidInput, "invalid amzDate digits (expected YYYYMMDDTHHMMSSZ)"))
+	}
+	.Err(S3Error.New(.InvalidInput, "invalid amzDate calendar/time range: " + amzDate))
+}
+
+@NoGC
+fun HasCrLfOrNulSlice(bs: Slice[U8]) -> Bool {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'\r' || b == b'\n' || b == 0 as U8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+@NoGC
+fun IsBucketLowerAlnum(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+}
+
+// 0 = valid, 1 = length, 2 = start/end, 3 = char, 4 = adjacent dots, 5 = dot-hyphen, 6 = ipv4
+@NoGC
+fun ValidateBucketNameCode(bs: Slice[U8]) -> I64 {
+	let n = bs.Len()
+	if n < BUCKET_MIN_LEN || n > BUCKET_MAX_LEN {
+		return 1
+	}
+	if !IsBucketLowerAlnum(bs[0]) || !IsBucketLowerAlnum(bs[n - 1]) {
+		return 2
+	}
+	var prevDot = false
+	var prevHyphen = false
+	var ipv4Possible = true
+	var dots: I64 = 0
+	var labelLen: I64 = 0
+	var labelVal: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b >= b'a' && b <= b'z' {
+			ipv4Possible = false
+			prevDot = false
+			prevHyphen = false
+		} else if b >= b'0' && b <= b'9' {
+			if ipv4Possible {
+				labelLen += 1
+				labelVal = labelVal * 10 + (b - b'0') as I64
+				if labelLen > 3 || labelVal > 255 {
+					ipv4Possible = false
+				}
+			}
+			prevDot = false
+			prevHyphen = false
+		} else if b == b'-' {
+			if prevDot {
+				return 5
+			}
+			ipv4Possible = false
+			prevDot = false
+			prevHyphen = true
+		} else if b == b'.' {
+			if prevDot {
+				return 4
+			}
+			if prevHyphen {
+				return 5
+			}
+			if ipv4Possible {
+				if labelLen == 0 || labelLen > 3 || labelVal > 255 {
+					ipv4Possible = false
+				} else {
+					dots += 1
+					labelLen = 0
+					labelVal = 0
+				}
+			}
+			prevDot = true
+			prevHyphen = false
+		} else {
+			return 3
+		}
+		i += 1
+	}
+	if ipv4Possible && dots == 3 && labelLen > 0 && labelLen <= 3 && labelVal <= 255 {
+		return 6
+	}
+	0
+}
+
+/// Validates an S3 bucket name against S3 naming rules.
+///
+/// Allowed characters are lowercase ASCII letters, digits, hyphens, and dots;
+/// length must be 3..63, the name must start/end with a lowercase letter or digit,
+/// adjacent dots and IPv4-formatted names are rejected, and any other byte
+/// (including `/`, `\`, `?`, `#`, spaces, CR, LF, NUL) fails with an `InvalidInput` error.
+pub fun ValidateBucketName(bucket: String) -> Unit ! S3Error {
+	let code = ValidateBucketNameCode(bucket.Bytes())
+	if code == 0 {
+		return .Ok(.())
+	}
+	if code == 1 {
+		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: length must be 3..63"))
+	}
+	if code == 2 {
+		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: must start and end with a lowercase letter or digit"))
+	}
+	if code == 3 {
+		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: only lowercase letters, digits, hyphens, and dots are allowed"))
+	}
+	if code == 4 {
+		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: adjacent dots are not allowed"))
+	}
+	if code == 5 {
+		return .Err(S3Error.New(.InvalidInput, "invalid bucket name: dot and hyphen must not be adjacent"))
+	}
+	.Err(S3Error.New(.InvalidInput, "invalid bucket name: must not be formatted as an IPv4 address"))
+}

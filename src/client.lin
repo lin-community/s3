@@ -1,10 +1,8 @@
-//! Networked S3-compatible HTTP/HTTPS client (`S3Client`) built on `std.net` and `std.http`.
-//!
-//! Available on all targets with `BuildTarget.HAS_NET`.
+//! Networked S3-compatible HTTP/HTTPS client types, byte/chunked body codecs,
+//! and zero-copy TCP send helpers (`HAS_NET`).
 
 @file:When(BuildTarget.HAS_NET)
 
-import core.sort
 import std.io
 import std.net
 import std.time
@@ -304,7 +302,6 @@ struct SendAttempt {
 }
 
 /// Writes all bytes of `data` to `conn`, recording how many bytes reached the socket before any error.
-/// This is the single shared zero-copy send-all loop used by string, raw-byte, and slice paths.
 fun TrySendAllTcpSlice(conn: net.TcpStream, data: Slice[U8]) -> SendAttempt {
 	var c = conn
 	let total = data.Len()
@@ -328,17 +325,14 @@ fun TrySendAllTcpSlice(conn: net.TcpStream, data: Slice[U8]) -> SendAttempt {
 	SendAttempt{ sent: offset; err: "" }
 }
 
-/// Attempts to write all of `data` to `conn`, recording how many bytes reached the socket before any error.
 fun TrySendAllTcp(conn: net.TcpStream, data: String) -> SendAttempt {
 	TrySendAllTcpSlice(conn, data.Bytes())
 }
 
-/// Attempts to write all raw bytes directly as a `Slice[U8]` with zero String glue copies.
 fun TrySendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> SendAttempt {
 	TrySendAllTcpSlice(conn, data.AsSlice())
 }
 
-/// Writes all of `data` to `conn` via `io.WriteAll` or returns the underlying socket error.
 fun SendAllTcp(conn: net.TcpStream, data: String) -> Unit ! S3Error {
 	var c = conn
 	match io.WriteAll[net.TcpStream](var c, data.Bytes()) {
@@ -348,335 +342,14 @@ fun SendAllTcp(conn: net.TcpStream, data: String) -> Unit ! S3Error {
 }
 
 /// Returns true when a request may be transparently retried after bytes reached a reused socket.
-/// Restricted to read-only methods; PUT/POST/PATCH/DELETE are never replayed after transmission.
 fun SafeToRetryAfterReuse(method: String) -> Bool {
 	method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE"
 }
 
-/// Writes all raw bytes via `io.WriteAll` over a zero-copy slice view or returns the underlying socket error.
 fun SendAllTcpBytes(conn: net.TcpStream, data: List[U8]) -> Unit ! S3Error {
 	var c = conn
 	match io.WriteAll[net.TcpStream](var c, data.AsSlice()) {
 		.Ok(_) => .Ok(.())
 		.Err(e) => .Err(ClassifyTransportError(e.ToString(), false))
 	}
-}
-
-struct PlainHeaderEntry {
-	key: String
-	value: String
-}
-
-fun ComparePlainHeaderEntryOrd(a: PlainHeaderEntry, b: PlainHeaderEntry) -> Ordering {
-	let c = CompareSlices(a.key.Bytes(), b.key.Bytes())
-	if c < 0 {
-		return .Less
-	}
-	if c > 0 {
-		return .Greater
-	}
-	.Equal
-}
-
-@NoGC
-fun WriteSliceToArr1024(var dst: Array[U8, 1024], pos: I64, src: Slice[U8]) -> I64 {
-	let n = src.Len()
-	var i: I64 = 0
-	for i < n {
-		dst[pos + i] = src[i]
-		i += 1
-	}
-	pos + n
-}
-
-@NoGC
-fun WriteI64ToArr1024(var dst: Array[U8, 1024], pos: I64, value: I64) -> I64 {
-	if value == 0 {
-		dst[pos] = b'0'
-		return pos + 1
-	}
-	var v = value
-	var p = pos
-	if v < 0 {
-		dst[p] = b'-'
-		p += 1
-		v = -v
-	}
-	var digits = Array[U8, 24].Zero()
-	var dn: I64 = 0
-	for v > 0 {
-		digits[dn] = (b'0' as I64 + v % 10) as U8
-		dn += 1
-		v = v / 10
-	}
-	for dn > 0 {
-		dn -= 1
-		dst[p] = digits[dn]
-		p += 1
-	}
-	p
-}
-
-/// Builds the CRLF-terminated HTTP/1.1 request head for a signed plain-`http://` request.
-///
-/// Headers are emitted in deterministic lexicographic order with `Content-Length` added
-/// when a body (or `PUT`/`POST`) requires it.
-fun BuildPlainHttpHeadWire(
-	upperMethod: String,
-	reqTarget: String,
-	headers: Map[String, String],
-	bodyLen: I64,
-	keepAlive: Bool,
-) -> String {
-	let entries = List[PlainHeaderEntry].WithCapacity(headers.Len())
-	var hasContentLength = false
-	var headersLen: I64 = 0
-	for k, v in headers {
-		if !hasContentLength && AsciiEqIgnoreCaseSlice(k.Bytes(), b"content-length") {
-			hasContentLength = true
-		}
-		headersLen += k.Len() + v.Len() + 4
-		entries.Push(PlainHeaderEntry{ key: k; value: v })
-	}
-	let n = entries.Len()
-	if n > 1 {
-		if n <= 24 {
-			var s: I64 = 1
-			for s < n {
-				let cur = entries[s]
-				var j = s - 1
-				for j >= 0 && CompareSlices(entries[j].key.Bytes(), cur.key.Bytes()) > 0 {
-					entries.Set(j + 1, entries[j])
-					j -= 1
-				}
-				entries.Set(j + 1, cur)
-				s += 1
-			}
-		} else {
-			var view = entries.SubMut(0, n)
-			sort.SortBy[MutListView[PlainHeaderEntry], PlainHeaderEntry](var view, ComparePlainHeaderEntryOrd)
-		}
-	}
-
-	let needContentLen = !hasContentLength && (bodyLen > 0 || upperMethod == "PUT" || upperMethod == "POST")
-	let estCap = upperMethod.Len() + reqTarget.Len() + headersLen + 80
-	if estCap <= 1024 {
-		var tmp = Array[U8, 1024].Zero()
-		var p = WriteSliceToArr1024(var tmp, 0, upperMethod.Bytes())
-		tmp[p] = b' '
-		p += 1
-		p = WriteSliceToArr1024(var tmp, p, reqTarget.Bytes())
-		p = WriteSliceToArr1024(var tmp, p, b" HTTP/1.1\r\n")
-		var i: I64 = 0
-		for i < n {
-			let e = entries[i]
-			p = WriteSliceToArr1024(var tmp, p, e.key.Bytes())
-			tmp[p] = b':'
-			tmp[p + 1] = b' '
-			p += 2
-			p = WriteSliceToArr1024(var tmp, p, e.value.Bytes())
-			tmp[p] = b'\r'
-			tmp[p + 1] = b'\n'
-			p += 2
-			i += 1
-		}
-		if needContentLen {
-			p = WriteSliceToArr1024(var tmp, p, b"Content-Length: ")
-			p = WriteI64ToArr1024(var tmp, p, bodyLen)
-			tmp[p] = b'\r'
-			tmp[p + 1] = b'\n'
-			p += 2
-		}
-		if keepAlive {
-			p = WriteSliceToArr1024(var tmp, p, b"Connection: keep-alive\r\n\r\n")
-		} else {
-			p = WriteSliceToArr1024(var tmp, p, b"Connection: close\r\n\r\n")
-		}
-		return String.FromBytes(tmp.AsSlice()[0..p])
-	}
-
-	let headWire = StringBuilder.WithCapacity(estCap)
-	headWire.Append(upperMethod)
-	headWire.AppendByte(b' ')
-	headWire.Append(reqTarget)
-	headWire.Append(" HTTP/1.1\r\n")
-
-	var i: I64 = 0
-	for i < n {
-		let e = entries[i]
-		headWire.Append(e.key)
-		headWire.Append(": ")
-		headWire.Append(e.value)
-		headWire.Append("\r\n")
-		i += 1
-	}
-	if needContentLen {
-		headWire.Append("Content-Length: ")
-		headWire.AppendI64(bodyLen)
-		headWire.Append("\r\n")
-	}
-	if keepAlive {
-		headWire.Append("Connection: keep-alive\r\n\r\n")
-	} else {
-		headWire.Append("Connection: close\r\n\r\n")
-	}
-	headWire.Build()
-}
-
-const I64_MAX_VALUE: I64 = 9223372036854775807
-
-/// Parses a strict non-negative decimal Content-Length value (digits only, overflow-checked).
-fun ParseContentLengthDigits(raw: String) -> ?I64 {
-	let t = TrimSpaces(raw)
-	if t.Len() == 0 {
-		return .None
-	}
-	var acc: I64 = 0
-	var i: I64 = 0
-	for i < t.Len() {
-		let c = t.ByteAt(i)
-		if c < b'0' || c > b'9' {
-			return .None
-		}
-		let d = (c - b'0') as I64
-		if acc > (I64_MAX_VALUE - d) / 10 {
-			return .None
-		}
-		acc = acc * 10 + d
-		i += 1
-	}
-	.Some(acc)
-}
-
-/// Validates all Content-Length header lines in a raw response head (including duplicates).
-/// Returns -1 when no Content-Length header is present, otherwise the validated value.
-fun ValidateResponseContentLength(headStr: String) -> I64 ! S3Error {
-	let n = headStr.Len()
-	var pos: I64 = 0
-	for pos < n && headStr.ByteAt(pos) != b'\n' {
-		pos += 1
-	}
-	if pos < n {
-		pos += 1
-	}
-	var found = false
-	var cl: I64 = 0
-	for pos < n {
-		var lineEnd = pos
-		for lineEnd < n && headStr.ByteAt(lineEnd) != b'\n' {
-			lineEnd += 1
-		}
-		var trimEnd = lineEnd
-		if trimEnd > pos && headStr.ByteAt(trimEnd - 1) == b'\r' {
-			trimEnd -= 1
-		}
-		let line = headStr[pos..trimEnd]
-		pos = if lineEnd < n { lineEnd + 1 } else { n }
-		let colon = FindSubstringFrom(line, ":", 0)
-		if colon > 0 {
-			let name = AsciiToLower(TrimSpaces(line[0..colon]))
-			if name == "content-length" {
-				let rawValue = TrimSpaces(line[colon + 1..line.Len()])
-				var partStart: I64 = 0
-				for {
-					let comma = FindSubstringFrom(rawValue, ",", partStart)
-					let partEnd = if comma >= 0 { comma } else { rawValue.Len() }
-					let part = TrimSpaces(rawValue[partStart..partEnd])
-					if part.Len() > 0 && part.ByteAt(0) == b'-' {
-						return .Err(S3Error.New(.Protocol, "negative Content-Length in response: \"" + rawValue + "\""))
-					}
-					let parsed = match ParseContentLengthDigits(part) {
-						.Some(v) => v
-						.None => return .Err(S3Error.New(.Protocol, "invalid Content-Length in response: \"" + rawValue + "\""))
-					}
-					if found {
-						if parsed != cl {
-							return .Err(S3Error.New(.Protocol, "conflicting duplicate Content-Length headers in response (" +
-								cl.ToString() + " vs " + parsed.ToString() + ")"))
-						}
-					} else {
-						found = true
-						cl = parsed
-					}
-					if comma < 0 {
-						break
-					}
-					partStart = comma + 1
-				}
-			}
-		}
-	}
-	if found {
-		return .Ok(cl)
-	}
-	.Ok(-1)
-}
-
-/// Parses an HTTP/1.1 status line and header block once (without touching any body bytes).
-fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String], Map[String, String], I64, Bool) ! S3Error {
-	let contentLength = try ValidateResponseContentLength(headStr)
-	let n = headStr.Len()
-	var pos: I64 = 0
-	for pos < n && headStr.ByteAt(pos) != b'\n' {
-		pos += 1
-	}
-	var statusEnd = pos
-	if statusEnd > 0 && headStr.ByteAt(statusEnd - 1) == b'\r' {
-		statusEnd -= 1
-	}
-	let statusLine = headStr[0..statusEnd]
-	if statusLine.Len() < 12 || !statusLine.StartsWith("HTTP/1.") {
-		return .Err(S3Error.New(.Protocol, "invalid HTTP status line"))
-	}
-	let minor = statusLine.ByteAt(7)
-	if (minor != b'1' && minor != b'0') || statusLine.ByteAt(8) != b' ' {
-		return .Err(S3Error.New(.Protocol, "invalid HTTP version in status line"))
-	}
-	let isHttp11 = minor == b'1'
-	let d0 = statusLine.ByteAt(9)
-	let d1 = statusLine.ByteAt(10)
-	let d2 = statusLine.ByteAt(11)
-	if d0 < b'0' || d0 > b'9' || d1 < b'0' || d1 > b'9' || d2 < b'0' || d2 > b'9' {
-		return .Err(S3Error.New(.Protocol, "invalid HTTP status code"))
-	}
-	let status = (d0 - b'0') as I64 * 100 + (d1 - b'0') as I64 * 10 + (d2 - b'0') as I64
-	if status < 100 || status > 599 {
-		return .Err(S3Error.New(.Protocol, "HTTP status code out of range"))
-	}
-	var statusText = ""
-	if statusLine.Len() > 12 {
-		if statusLine.ByteAt(12) != b' ' {
-			return .Err(S3Error.New(.Protocol, "invalid HTTP status line"))
-		}
-		statusText = statusLine[13..statusLine.Len()]
-	}
-	if pos < n {
-		pos += 1
-	}
-	let headers: Map[String, String] = [:]
-	let lower: Map[String, String] = [:]
-	for pos < n {
-		var lineEnd = pos
-		for lineEnd < n && headStr.ByteAt(lineEnd) != b'\n' {
-			lineEnd += 1
-		}
-		var trimEnd = lineEnd
-		if trimEnd > pos && headStr.ByteAt(trimEnd - 1) == b'\r' {
-			trimEnd -= 1
-		}
-		let line = headStr[pos..trimEnd]
-		pos = if lineEnd < n { lineEnd + 1 } else { n }
-		if line.Len() == 0 {
-			continue
-		}
-		let colon = FindSubstringFrom(line, ":", 0)
-		if colon <= 0 {
-			return .Err(S3Error.New(.Protocol, "malformed HTTP response header"))
-		}
-		let name = TrimSpaces(line[0..colon])
-		let val = TrimSpaces(line[colon + 1..line.Len()])
-		headers.Set(name, val)
-		lower.Set(AsciiToLower(name), val)
-	}
-	.Ok(.(status, statusText, headers, lower, contentLength, isHttp11))
 }

@@ -1,0 +1,208 @@
+//! Single-pass validating S3 `<Error>` XML response parser (`ParseErrorXml`).
+
+// Match depth-2 tag name under <Error>:
+// 0=other, 1=Code, 2=Message, 3=Resource, 4=RequestId, 5=HostId
+@NoGC
+fun MatchErrorChildTag(bs: Slice[U8], s: I64, e: I64) -> I64 {
+	let n = e - s
+	if n == 4 && SliceEqBytes(bs, s, e, b"Code") {
+		return 1
+	}
+	if n == 6 && SliceEqBytes(bs, s, e, b"HostId") {
+		return 5
+	}
+	if n == 7 && SliceEqBytes(bs, s, e, b"Message") {
+		return 2
+	}
+	if n == 8 && SliceEqBytes(bs, s, e, b"Resource") {
+		return 3
+	}
+	if n == 9 && SliceEqBytes(bs, s, e, b"RequestId") {
+		return 4
+	}
+	0
+}
+
+struct ErrorXmlAccum {
+	code: String = ""
+	message: String = ""
+	resource: String = ""
+	requestId: String = ""
+	hostId: String = ""
+	captureField: I64 = 0
+	captureStart: I64 = 0
+	captureHasMarkup: Bool = false
+	captureHasAmp: Bool = false
+}
+
+fun SetErrorXmlField(var st: ErrorXmlAccum, fieldId: I64, val: String) {
+	if fieldId == 1 {
+		st.code = val
+	} else if fieldId == 2 {
+		st.message = val
+	} else if fieldId == 3 {
+		st.resource = val
+	} else if fieldId == 4 {
+		st.requestId = val
+	} else if fieldId == 5 {
+		st.hostId = val
+	}
+}
+
+/// Parses an S3 XML `<Error>` response body in a single validating O(n) pass.
+pub fun ParseErrorXml(xml: String, statusCode: I64) -> S3Error ! S3Error {
+	let bs = xml.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return .Err(S3Error.New(.Parse, "empty XML document"))
+	}
+	if n > MAX_XML_BYTES {
+		return .Err(S3Error.New(.LimitExceeded, "XML document exceeds 16 MiB limit"))
+	}
+	var pos: I64 = 0
+	if n >= 3 && bs[0] == 0xEF as U8 && bs[1] == 0xBB as U8 && bs[2] == 0xBF as U8 {
+		pos = 3
+	}
+
+	var tagStarts = Array[I64, 64].Zero()
+	var tagEnds = Array[I64, 64].Zero()
+	var depth: I64 = 0
+	var rootCount: I64 = 0
+	var rootIsError = false
+	var st = ErrorXmlAccum{}
+
+	for pos < n {
+		let b = bs[pos]
+		if b == 0 as U8 {
+			return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+		}
+		if b != b'<' {
+			if depth == 0 {
+				if !IsAsciiSpace(b) {
+					return .Err(S3Error.New(.Parse, "unexpected text outside XML root element"))
+				}
+				pos += 1
+				continue
+			}
+			if b == b'&' {
+				let next = ValidateXmlEntitySlice(bs, pos, n)
+				if next < 0 {
+					return .Err(XmlEntityError(next))
+				}
+				if st.captureField != 0 {
+					st.captureHasAmp = true
+				}
+				pos = next
+				continue
+			}
+			pos = ScanXmlTextFast(bs, pos + 1, n)
+			continue
+		}
+
+		if pos + 1 >= n {
+			return .Err(S3Error.New(.Parse, "unclosed '<' in XML"))
+		}
+		let nextCh = bs[pos + 1]
+		if nextCh == b'?' || nextCh == b'!' {
+			pos = try SkipXmlBangOrPi(bs, pos, n, depth)
+			if st.captureField != 0 {
+				st.captureHasMarkup = true
+			}
+			continue
+		}
+		if nextCh == b'/' {
+			let ct = ScanXmlCloseTag(bs, pos + 2, n)
+			if ct.0 == -2 {
+				return .Err(S3Error.New(.Parse, "empty XML closing tag"))
+			}
+			if ct.0 < 0 {
+				return .Err(S3Error.New(.Parse, "malformed XML closing tag"))
+			}
+			if depth == 0 {
+				return .Err(S3Error.New(.Parse, "unexpected XML closing tag </" + xml[pos + 2..ct.0] + ">"))
+			}
+			let curDepth = depth
+			depth -= 1
+			if !SliceEqRange(bs, tagStarts[depth], tagEnds[depth], pos + 2, ct.0) {
+				return .Err(S3Error.New(.Parse, "mismatched XML closing tag: expected </" +
+					xml[tagStarts[depth]..tagEnds[depth]] + ">, got </" + xml[pos + 2..ct.0] + ">"))
+			}
+			if st.captureField != 0 && curDepth == 2 {
+				let cf = st.captureField
+				st.captureField = 0
+				let val = if st.captureHasMarkup {
+					ExtractXmlElementText(xml, st.captureStart, pos)
+				} else if st.captureHasAmp {
+					XmlUnescapeRange(xml, st.captureStart, pos)
+				} else {
+					xml[st.captureStart..pos]
+				}
+				SetErrorXmlField(var st, cf, val)
+			}
+			pos = ct.1 + 1
+			continue
+		}
+
+		if depth == 0 {
+			rootCount += 1
+			if rootCount > 1 {
+				return .Err(S3Error.New(.Parse, "multiple root elements in XML"))
+			}
+		}
+		let ot = ScanXmlOpenTag(bs, pos + 1, n)
+		if ot.0 < 0 || ot.1 < 0 {
+			return .Err(XmlOpenTagError(xml, pos, ot.0, ot.1))
+		}
+		let selfClosing = ot.1 > ot.0 && bs[ot.1 - 1] == b'/'
+		let nameStart = pos + 1
+		if st.captureField != 0 {
+			st.captureHasMarkup = true
+		}
+		if depth == 0 {
+			if SliceEqBytes(bs, nameStart, ot.0, b"Error") {
+				rootIsError = true
+			}
+		} else if rootIsError && depth == 1 {
+			let eid = MatchErrorChildTag(bs, nameStart, ot.0)
+			if eid != 0 {
+				if selfClosing {
+					SetErrorXmlField(var st, eid, "")
+				} else {
+					st.captureField = eid
+					st.captureStart = ot.1 + 1
+					st.captureHasMarkup = false
+					st.captureHasAmp = false
+				}
+			}
+		}
+		if !selfClosing {
+			if depth >= MAX_XML_DEPTH {
+				return .Err(S3Error.New(.LimitExceeded, "XML nesting depth exceeds maximum limit"))
+			}
+			tagStarts[depth] = nameStart
+			tagEnds[depth] = ot.0
+			depth += 1
+		}
+		pos = ot.1 + 1
+	}
+
+	if depth != 0 {
+		return .Err(S3Error.New(.Parse, "unclosed XML element <" + xml[tagStarts[depth - 1]..tagEnds[depth - 1]] + ">"))
+	}
+	if rootCount == 0 {
+		return .Err(S3Error.New(.Parse, "missing root element in XML"))
+	}
+	if !rootIsError {
+		return .Err(S3Error.New(.Parse, "missing <Error> element in XML response"))
+	}
+
+	.Ok(S3Error{
+		kind: .Service
+		statusCode: statusCode
+		code: st.code
+		message: st.message
+		resource: st.resource
+		requestId: st.requestId
+		hostId: st.hostId
+	})
+}

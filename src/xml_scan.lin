@@ -1,0 +1,446 @@
+//! Low-level `@NoGC` XML token scanners, XXE/DTD fail-closed validation,
+//! and whole-document validator (`ValidateXmlDocument`).
+
+@NoGC
+fun IsXmlNameDelimiter(b: U8) -> Bool {
+	b == b'>' || b == b'/' || b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fun FindByteFrom(s: String, target: U8, start: I64, end: I64) -> I64 {
+	FindByteSlice(s.Bytes(), target, start, end)
+}
+
+@NoGC
+fun FindTagCloseGtSlice(bs: Slice[U8], start: I64, limit: I64) -> I64 {
+	var i = start
+	var quote: U8 = 0 as U8
+	for i < limit {
+		let b = bs[i]
+		if quote != 0 as U8 {
+			if b == quote {
+				quote = 0 as U8
+			}
+		} else if b == b'"' || b == b'\'' {
+			quote = b
+		} else if b == b'>' {
+			return i
+		} else if b == b'<' {
+			return -1
+		}
+		i += 1
+	}
+	-1
+}
+
+fun FindTagCloseGt(xml: String, start: I64, limit: I64) -> I64 {
+	FindTagCloseGtSlice(xml.Bytes(), start, limit)
+}
+
+// Returns next index after `;`, or:
+// -1 = unterminated/invalid entity syntax
+// -2 = invalid numeric char reference
+// -3 = unsupported/custom entity reference
+@NoGC
+fun ValidateXmlEntitySlice(bs: Slice[U8], ampPos: I64, limit: I64) -> I64 {
+	let semiLimit = if ampPos + 13 < limit {
+		ampPos + 13
+	} else {
+		limit
+	}
+	let semi = FindByteSlice(bs, b';', ampPos + 1, semiLimit)
+	if semi < 0 || semi <= ampPos + 1 {
+		return -1
+	}
+	let entStart = ampPos + 1
+	let entLen = semi - entStart
+	let c0 = bs[entStart]
+	if entLen == 4 {
+		if (c0 == b'q' && bs[entStart + 1] == b'u' && bs[entStart + 2] == b'o' && bs[entStart + 3] == b't') ||
+				(c0 == b'a' && bs[entStart + 1] == b'p' && bs[entStart + 2] == b'o' && bs[entStart + 3] == b's') {
+			return semi + 1
+		}
+	} else if entLen == 3 {
+		if c0 == b'a' && bs[entStart + 1] == b'm' && bs[entStart + 2] == b'p' {
+			return semi + 1
+		}
+	} else if entLen == 2 {
+		if (c0 == b'l' || c0 == b'g') && bs[entStart + 1] == b't' {
+			return semi + 1
+		}
+		if c0 != b'#' {
+			return -3
+		}
+	}
+	if entLen >= 2 && c0 == b'#' {
+		let cp = if bs[entStart + 1] == b'x' || bs[entStart + 1] == b'X' {
+			ParseHexSlice(bs, entStart + 2, semi)
+		} else {
+			ParseUnsignedDecimalSlice(bs, entStart + 1, semi)
+		}
+		if cp >= 0 && IsValidXmlCodePoint(cp) {
+			return semi + 1
+		}
+		return -2
+	}
+	-3
+}
+
+// Scans XML text inside an open element until `<`, `&`, or `\0`.
+@NoGC
+fun ScanXmlTextFast(bs: Slice[U8], start: I64, n: I64) -> I64 {
+	var i = start
+	for i < n {
+		let b = bs[i]
+		if b > b'<' {
+			i += 1
+			continue
+		}
+		if b == b'<' || b == b'&' || b == 0 as U8 {
+			return i
+		}
+		i += 1
+	}
+	n
+}
+
+// Scans `?>` with NUL check. Returns index of `?`, -1 if unclosed, -2 if NUL byte.
+@NoGC
+fun FindPiEndNoNul(bs: Slice[U8], start: I64, n: I64) -> I64 {
+	var i = start
+	for i < n {
+		let b = bs[i]
+		if b == 0 as U8 {
+			return -2
+		}
+		if b == b'?' && i + 1 < n && bs[i + 1] == b'>' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+// Scans `-->` with NUL check. Returns index of first `-`, -1 if unclosed, -2 if NUL byte.
+@NoGC
+fun FindCommentEndNoNul(bs: Slice[U8], start: I64, n: I64) -> I64 {
+	var i = start
+	for i < n {
+		let b = bs[i]
+		if b == 0 as U8 {
+			return -2
+		}
+		if b == b'-' && i + 2 < n && bs[i + 1] == b'-' && bs[i + 2] == b'>' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+// Scans `]]>` with NUL check. Returns index of first `]`, -1 if unclosed, -2 if NUL byte.
+@NoGC
+fun FindCdataEndNoNul(bs: Slice[U8], start: I64, n: I64) -> I64 {
+	var i = start
+	for i < n {
+		let b = bs[i]
+		if b == 0 as U8 {
+			return -2
+		}
+		if b == b']' && i + 2 < n && bs[i + 1] == b']' && bs[i + 2] == b'>' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+@NoGC
+fun IsCommentStart(bs: Slice[U8], pos: I64, n: I64) -> Bool {
+	pos + 4 <= n && bs[pos + 1] == b'!' && bs[pos + 2] == b'-' && bs[pos + 3] == b'-'
+}
+
+@NoGC
+fun IsCdataStart(bs: Slice[U8], pos: I64, n: I64) -> Bool {
+	pos + 9 <= n && bs[pos + 1] == b'!' && bs[pos + 2] == b'[' && bs[pos + 3] == b'C' &&
+		bs[pos + 4] == b'D' && bs[pos + 5] == b'A' && bs[pos + 6] == b'T' && bs[pos + 7] == b'A' &&
+		bs[pos + 8] == b'['
+}
+
+// Scans opening tag attributes from `nameEnd` to `>`.
+// Returns index of `>`, or:
+// -1 = unclosed tag/quote, -2 = NUL byte, -3 = unexpected `<`,
+// -4 = invalid/unterminated entity, -5 = invalid numeric char ref, -6 = custom entity
+@NoGC
+fun ScanOpenTagAttrs(bs: Slice[U8], nameEnd: I64, n: I64) -> I64 {
+	var scan = nameEnd
+	var quote: U8 = 0 as U8
+	for scan < n {
+		let ch = bs[scan]
+		if ch == 0 as U8 {
+			return -2
+		}
+		if quote != 0 as U8 {
+			if ch == quote {
+				quote = 0 as U8
+			} else if ch == b'&' {
+				let next = ValidateXmlEntitySlice(bs, scan, n)
+				if next < 0 {
+					return next - 3
+				}
+				scan = next
+				continue
+			}
+		} else if ch == b'"' || ch == b'\'' {
+			quote = ch
+		} else if ch == b'<' {
+			return -3
+		} else if ch == b'>' {
+			return scan
+		}
+		scan += 1
+	}
+	-1
+}
+
+// Scans an opening tag starting at `nameStart` (byte after '<').
+// Returns `(nameEnd, gt)`. On error, `nameEnd < 0` or `gt < 0`.
+@NoGC
+fun ScanXmlOpenTag(bs: Slice[U8], nameStart: I64, n: I64) -> struct(I64, I64) {
+	var nameEnd = nameStart
+	for nameEnd < n {
+		let nb = bs[nameEnd]
+		if nb > b'>' {
+			nameEnd += 1
+			continue
+		}
+		if nb == b'>' {
+			if nameEnd == nameStart {
+				return .(-2, 0)
+			}
+			return .(nameEnd, nameEnd)
+		}
+		if IsXmlNameDelimiter(nb) {
+			break
+		}
+		if nb == 0 as U8 || nb == b'<' || nb == b'=' || nb == b'"' || nb == b'\'' {
+			return .(-1, 0)
+		}
+		nameEnd += 1
+	}
+	if nameEnd == nameStart {
+		return .(-2, 0)
+	}
+	let gt = ScanOpenTagAttrs(bs, nameEnd, n)
+	.(nameEnd, gt)
+}
+
+// Scans a closing tag starting at `nameStart` (byte after "</").
+// Returns `(closeEnd, closeGt)`. On error, `closeEnd < 0` (-1 malformed, -2 empty).
+@NoGC
+fun ScanXmlCloseTag(bs: Slice[U8], nameStart: I64, n: I64) -> struct(I64, I64) {
+	var closeEnd = nameStart
+	for closeEnd < n {
+		let cb = bs[closeEnd]
+		if cb > b'>' {
+			closeEnd += 1
+			continue
+		}
+		if cb == b'>' {
+			if closeEnd == nameStart {
+				return .(-2, 0)
+			}
+			return .(closeEnd, closeEnd)
+		}
+		if IsXmlNameDelimiter(cb) {
+			break
+		}
+		if cb == 0 as U8 || cb == b'<' {
+			return .(-1, 0)
+		}
+		closeEnd += 1
+	}
+	if closeEnd == nameStart {
+		return .(-2, 0)
+	}
+	var ws = closeEnd
+	for ws < n && IsAsciiSpace(bs[ws]) {
+		ws += 1
+	}
+	if ws >= n || bs[ws] != b'>' {
+		return .(-1, 0)
+	}
+	.(closeEnd, ws)
+}
+
+fun XmlEntityError(code: I64) -> S3Error {
+	if code == -1 || code == -4 {
+		return S3Error.New(.Parse, "unterminated or invalid XML entity reference")
+	}
+	if code == -2 || code == -5 {
+		return S3Error.New(.Parse, "invalid numeric XML character reference")
+	}
+	S3Error.New(.Parse, "unsupported or custom XML entity reference rejected")
+}
+
+fun XmlOpenTagError(xml: String, pos: I64, nameEnd: I64, gt: I64) -> S3Error {
+	if nameEnd == -1 {
+		return S3Error.New(.Parse, "malformed XML element name")
+	}
+	if nameEnd == -2 {
+		return S3Error.New(.Parse, "empty XML tag name")
+	}
+	if gt == -2 {
+		return S3Error.New(.Parse, "NUL byte not allowed in XML")
+	}
+	if gt == -3 {
+		return S3Error.New(.Parse, "unexpected '<' inside XML tag")
+	}
+	if gt <= -4 {
+		return XmlEntityError(gt)
+	}
+	S3Error.New(.Parse, "unclosed XML opening tag <" + xml[pos + 1..nameEnd] + ">")
+}
+
+fun SkipXmlBangOrPi(bs: Slice[U8], pos: I64, n: I64, depth: I64) -> I64 ! S3Error {
+	let nextCh = bs[pos + 1]
+	if nextCh == b'?' {
+		let piEnd = FindPiEndNoNul(bs, pos + 2, n)
+		if piEnd == -2 {
+			return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+		}
+		if piEnd < 0 {
+			return .Err(S3Error.New(.Parse, "unclosed XML processing instruction"))
+		}
+		return .Ok(piEnd + 2)
+	}
+	if IsCommentStart(bs, pos, n) {
+		let cEnd = FindCommentEndNoNul(bs, pos + 4, n)
+		if cEnd == -2 {
+			return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+		}
+		if cEnd < 0 {
+			return .Err(S3Error.New(.Parse, "unclosed XML comment"))
+		}
+		return .Ok(cEnd + 3)
+	}
+	if IsCdataStart(bs, pos, n) {
+		if depth == 0 {
+			return .Err(S3Error.New(.Parse, "CDATA section outside XML root element"))
+		}
+		let cdEnd = FindCdataEndNoNul(bs, pos + 9, n)
+		if cdEnd == -2 {
+			return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+		}
+		if cdEnd < 0 {
+			return .Err(S3Error.New(.Parse, "unclosed XML CDATA section"))
+		}
+		return .Ok(cdEnd + 3)
+	}
+	.Err(S3Error.New(.Parse, "XML DTD/DOCTYPE/ENTITY declarations are forbidden"))
+}
+
+/// Validates an XML document in a single O(n) zero-allocation pass before parsing:
+/// - Rejects oversized documents (> 16 MiB) and excessive nesting depth (> 64)
+/// - Rejects NUL bytes, DTDs (`<!DOCTYPE`), entity declarations (`<!ENTITY`), and custom entity references (XXE / billion laughs)
+/// - Rejects unclosed tags, mismatched closing tags, unclosed comments/PI/CDATA, unclosed quotes, and non-whitespace outside root
+fun ValidateXmlDocument(xml: String) -> Unit ! S3Error {
+	let bs = xml.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return .Err(S3Error.New(.Parse, "empty XML document"))
+	}
+	if n > MAX_XML_BYTES {
+		return .Err(S3Error.New(.LimitExceeded, "XML document exceeds 16 MiB limit"))
+	}
+	var pos: I64 = 0
+	if n >= 3 && bs[0] == 0xEF as U8 && bs[1] == 0xBB as U8 && bs[2] == 0xBF as U8 {
+		pos = 3
+	}
+	var tagStarts = Array[I64, 64].Zero()
+	var tagEnds = Array[I64, 64].Zero()
+	var depth: I64 = 0
+	var rootCount: I64 = 0
+
+	for pos < n {
+		let b = bs[pos]
+		if b == 0 as U8 {
+			return .Err(S3Error.New(.Parse, "NUL byte not allowed in XML"))
+		}
+		if b != b'<' {
+			if depth == 0 {
+				if !IsAsciiSpace(b) {
+					return .Err(S3Error.New(.Parse, "unexpected text outside XML root element"))
+				}
+				pos += 1
+				continue
+			}
+			if b == b'&' {
+				let next = ValidateXmlEntitySlice(bs, pos, n)
+				if next < 0 {
+					return .Err(XmlEntityError(next))
+				}
+				pos = next
+				continue
+			}
+			pos = ScanXmlTextFast(bs, pos + 1, n)
+			continue
+		}
+
+		if pos + 1 >= n {
+			return .Err(S3Error.New(.Parse, "unclosed '<' in XML"))
+		}
+		let nextCh = bs[pos + 1]
+		if nextCh == b'?' || nextCh == b'!' {
+			pos = try SkipXmlBangOrPi(bs, pos, n, depth)
+			continue
+		}
+		if nextCh == b'/' {
+			let ct = ScanXmlCloseTag(bs, pos + 2, n)
+			if ct.0 == -2 {
+				return .Err(S3Error.New(.Parse, "empty XML closing tag"))
+			}
+			if ct.0 < 0 {
+				return .Err(S3Error.New(.Parse, "malformed XML closing tag"))
+			}
+			if depth == 0 {
+				return .Err(S3Error.New(.Parse, "unexpected XML closing tag </" + xml[pos + 2..ct.0] + ">"))
+			}
+			depth -= 1
+			if !SliceEqRange(bs, tagStarts[depth], tagEnds[depth], pos + 2, ct.0) {
+				return .Err(S3Error.New(.Parse, "mismatched XML closing tag: expected </" +
+					xml[tagStarts[depth]..tagEnds[depth]] + ">, got </" + xml[pos + 2..ct.0] + ">"))
+			}
+			pos = ct.1 + 1
+			continue
+		}
+
+		if depth == 0 {
+			rootCount += 1
+			if rootCount > 1 {
+				return .Err(S3Error.New(.Parse, "multiple root elements in XML"))
+			}
+		}
+		let ot = ScanXmlOpenTag(bs, pos + 1, n)
+		if ot.0 < 0 || ot.1 < 0 {
+			return .Err(XmlOpenTagError(xml, pos, ot.0, ot.1))
+		}
+		let selfClosing = ot.1 > ot.0 && bs[ot.1 - 1] == b'/'
+		if !selfClosing {
+			if depth >= MAX_XML_DEPTH {
+				return .Err(S3Error.New(.LimitExceeded, "XML nesting depth exceeds maximum limit"))
+			}
+			tagStarts[depth] = pos + 1
+			tagEnds[depth] = ot.0
+			depth += 1
+		}
+		pos = ot.1 + 1
+	}
+
+	if depth != 0 {
+		return .Err(S3Error.New(.Parse, "unclosed XML element <" + xml[tagStarts[depth - 1]..tagEnds[depth - 1]] + ">"))
+	}
+	if rootCount == 0 {
+		return .Err(S3Error.New(.Parse, "missing root element in XML"))
+	}
+	.Ok(.())
+}

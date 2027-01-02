@@ -1,0 +1,468 @@
+//! HTTP/1.1 request head wire serialization, response head parsing, and
+//! shared incremental HTTP/HTTPS response framing state machine (`HAS_NET`).
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.sort
+
+struct PlainHeaderEntry {
+	key: String
+	value: String
+}
+
+fun ComparePlainHeaderEntryOrd(a: PlainHeaderEntry, b: PlainHeaderEntry) -> Ordering {
+	let c = CompareSlices(a.key.Bytes(), b.key.Bytes())
+	if c < 0 {
+		return .Less
+	}
+	if c > 0 {
+		return .Greater
+	}
+	.Equal
+}
+
+/// Builds the CRLF-terminated HTTP/1.1 request head for a signed HTTP/HTTPS request.
+///
+/// Headers are emitted in deterministic lexicographic order with `Content-Length` added
+/// when a body (or `PUT`/`POST`) requires it.
+fun BuildPlainHttpHeadWire(
+	upperMethod: String,
+	reqTarget: String,
+	headers: Map[String, String],
+	bodyLen: I64,
+	keepAlive: Bool,
+) -> String {
+	let entries = List[PlainHeaderEntry].WithCapacity(headers.Len())
+	var hasContentLength = false
+	var headersLen: I64 = 0
+	for k, v in headers {
+		if !hasContentLength && AsciiEqIgnoreCaseSlice(k.Bytes(), b"content-length") {
+			hasContentLength = true
+		}
+		headersLen += k.Len() + v.Len() + 4
+		entries.Push(PlainHeaderEntry{ key: k; value: v })
+	}
+	let n = entries.Len()
+	if n > 1 {
+		if n <= 24 {
+			var s: I64 = 1
+			for s < n {
+				let cur = entries[s]
+				var j = s - 1
+				for j >= 0 && CompareSlices(entries[j].key.Bytes(), cur.key.Bytes()) > 0 {
+					entries.Set(j + 1, entries[j])
+					j -= 1
+				}
+				entries.Set(j + 1, cur)
+				s += 1
+			}
+		} else {
+			var view = entries.SubMut(0, n)
+			sort.SortBy[MutListView[PlainHeaderEntry], PlainHeaderEntry](var view, ComparePlainHeaderEntryOrd)
+		}
+	}
+
+	let needContentLen = !hasContentLength && (bodyLen > 0 || upperMethod == "PUT" || upperMethod == "POST")
+	let estCap = upperMethod.Len() + reqTarget.Len() + headersLen + 80
+	if estCap <= 1024 {
+		var tmp = Array[U8, 1024].Zero()
+		var p = WriteSliceToArr1024(var tmp, 0, upperMethod.Bytes())
+		tmp[p] = b' '
+		p += 1
+		p = WriteSliceToArr1024(var tmp, p, reqTarget.Bytes())
+		p = WriteSliceToArr1024(var tmp, p, b" HTTP/1.1\r\n")
+		var i: I64 = 0
+		for i < n {
+			let e = entries[i]
+			p = WriteSliceToArr1024(var tmp, p, e.key.Bytes())
+			tmp[p] = b':'
+			tmp[p + 1] = b' '
+			p += 2
+			p = WriteSliceToArr1024(var tmp, p, e.value.Bytes())
+			tmp[p] = b'\r'
+			tmp[p + 1] = b'\n'
+			p += 2
+			i += 1
+		}
+		if needContentLen {
+			p = WriteSliceToArr1024(var tmp, p, b"Content-Length: ")
+			p = WriteI64ToArr1024(var tmp, p, bodyLen)
+			tmp[p] = b'\r'
+			tmp[p + 1] = b'\n'
+			p += 2
+		}
+		if keepAlive {
+			p = WriteSliceToArr1024(var tmp, p, b"Connection: keep-alive\r\n\r\n")
+		} else {
+			p = WriteSliceToArr1024(var tmp, p, b"Connection: close\r\n\r\n")
+		}
+		return String.FromBytes(tmp.AsSlice()[0..p])
+	}
+
+	let headWire = StringBuilder.WithCapacity(estCap)
+	headWire.Append(upperMethod)
+	headWire.AppendByte(b' ')
+	headWire.Append(reqTarget)
+	headWire.Append(" HTTP/1.1\r\n")
+	var i: I64 = 0
+	for i < n {
+		let e = entries[i]
+		headWire.Append(e.key)
+		headWire.Append(": ")
+		headWire.Append(e.value)
+		headWire.Append("\r\n")
+		i += 1
+	}
+	if needContentLen {
+		headWire.Append("Content-Length: ")
+		headWire.AppendI64(bodyLen)
+		headWire.Append("\r\n")
+	}
+	if keepAlive {
+		headWire.Append("Connection: keep-alive\r\n\r\n")
+	} else {
+		headWire.Append("Connection: close\r\n\r\n")
+	}
+	headWire.Build()
+}
+
+/// Parses a strict non-negative decimal Content-Length value (digits only, overflow-checked).
+fun ParseContentLengthDigits(raw: String) -> ?I64 {
+	let t = TrimSpaces(raw)
+	if t.Len() == 0 {
+		return .None
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < t.Len() {
+		let c = t.ByteAt(i)
+		if c < b'0' || c > b'9' {
+			return .None
+		}
+		let d = (c - b'0') as I64
+		if acc > (I64_MAX_SIGNED - d) / 10 {
+			return .None
+		}
+		acc = acc * 10 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+/// Validates all Content-Length header lines in a raw response head (including duplicates).
+/// Returns -1 when no Content-Length header is present, otherwise the validated value.
+fun ValidateResponseContentLength(headStr: String) -> I64 ! S3Error {
+	let n = headStr.Len()
+	var pos: I64 = 0
+	for pos < n && headStr.ByteAt(pos) != b'\n' {
+		pos += 1
+	}
+	if pos < n {
+		pos += 1
+	}
+	var found = false
+	var cl: I64 = 0
+	for pos < n {
+		var lineEnd = pos
+		for lineEnd < n && headStr.ByteAt(lineEnd) != b'\n' {
+			lineEnd += 1
+		}
+		var trimEnd = lineEnd
+		if trimEnd > pos && headStr.ByteAt(trimEnd - 1) == b'\r' {
+			trimEnd -= 1
+		}
+		let line = headStr[pos..trimEnd]
+		pos = if lineEnd < n { lineEnd + 1 } else { n }
+		let colon = FindSubstringFrom(line, ":", 0)
+		if colon <= 0 || AsciiToLower(TrimSpaces(line[0..colon])) != "content-length" {
+			continue
+		}
+		let rawValue = TrimSpaces(line[colon + 1..line.Len()])
+		var partStart: I64 = 0
+		for {
+			let comma = FindSubstringFrom(rawValue, ",", partStart)
+			let partEnd = if comma >= 0 { comma } else { rawValue.Len() }
+			let part = TrimSpaces(rawValue[partStart..partEnd])
+			if part.Len() > 0 && part.ByteAt(0) == b'-' {
+				return .Err(S3Error.New(.Protocol, "negative Content-Length in response: \"" + rawValue + "\""))
+			}
+			let parsed = match ParseContentLengthDigits(part) {
+				.Some(v) => v
+				.None => return .Err(S3Error.New(.Protocol, "invalid Content-Length in response: \"" + rawValue + "\""))
+			}
+			if found && parsed != cl {
+				return .Err(S3Error.New(.Protocol, "conflicting duplicate Content-Length headers in response (" + cl.ToString() +
+					" vs " + parsed.ToString() + ")"))
+			}
+			found = true
+			cl = parsed
+			if comma < 0 {
+				break
+			}
+			partStart = comma + 1
+		}
+	}
+	if found { .Ok(cl) } else { .Ok(-1) }
+}
+
+/// Parses an HTTP/1.1 status line and header block once (without touching any body bytes).
+fun ParseHttpHeadOnce(headStr: String) -> struct(I64, String, Map[String, String], Map[String, String], I64, Bool) ! S3Error {
+	let contentLength = try ValidateResponseContentLength(headStr)
+	let n = headStr.Len()
+	var pos: I64 = 0
+	for pos < n && headStr.ByteAt(pos) != b'\n' {
+		pos += 1
+	}
+	var statusEnd = pos
+	if statusEnd > 0 && headStr.ByteAt(statusEnd - 1) == b'\r' {
+		statusEnd -= 1
+	}
+	let statusLine = headStr[0..statusEnd]
+	if statusLine.Len() < 12 || !statusLine.StartsWith("HTTP/1.") {
+		return .Err(S3Error.New(.Protocol, "invalid HTTP status line"))
+	}
+	let minor = statusLine.ByteAt(7)
+	if (minor != b'1' && minor != b'0') || statusLine.ByteAt(8) != b' ' {
+		return .Err(S3Error.New(.Protocol, "invalid HTTP version in status line"))
+	}
+	let isHttp11 = minor == b'1'
+	let d0 = statusLine.ByteAt(9)
+	let d1 = statusLine.ByteAt(10)
+	let d2 = statusLine.ByteAt(11)
+	if d0 < b'0' || d0 > b'9' || d1 < b'0' || d1 > b'9' || d2 < b'0' || d2 > b'9' {
+		return .Err(S3Error.New(.Protocol, "invalid HTTP status code"))
+	}
+	let status = (d0 - b'0') as I64 * 100 + (d1 - b'0') as I64 * 10 + (d2 - b'0') as I64
+	if status < 100 || status > 599 {
+		return .Err(S3Error.New(.Protocol, "HTTP status code out of range"))
+	}
+	var statusText = ""
+	if statusLine.Len() > 12 {
+		if statusLine.ByteAt(12) != b' ' {
+			return .Err(S3Error.New(.Protocol, "invalid HTTP status line"))
+		}
+		statusText = statusLine[13..statusLine.Len()]
+	}
+	if pos < n {
+		pos += 1
+	}
+	let headers: Map[String, String] = [:]
+	let lower: Map[String, String] = [:]
+	for pos < n {
+		var lineEnd = pos
+		for lineEnd < n && headStr.ByteAt(lineEnd) != b'\n' {
+			lineEnd += 1
+		}
+		var trimEnd = lineEnd
+		if trimEnd > pos && headStr.ByteAt(trimEnd - 1) == b'\r' {
+			trimEnd -= 1
+		}
+		let line = headStr[pos..trimEnd]
+		pos = if lineEnd < n { lineEnd + 1 } else { n }
+		if line.Len() == 0 {
+			continue
+		}
+		let colon = FindSubstringFrom(line, ":", 0)
+		if colon <= 0 {
+			return .Err(S3Error.New(.Protocol, "malformed HTTP response header"))
+		}
+		let name = TrimSpaces(line[0..colon])
+		let val = TrimSpaces(line[colon + 1..line.Len()])
+		headers.Set(name, val)
+		lower.Set(AsciiToLower(name), val)
+	}
+	.Ok(.(status, statusText, headers, lower, contentLength, isHttp11))
+}
+
+/// Shared incremental HTTP/HTTPS response parser state (O(n) header + chunked framing).
+struct HttpResponseParser {
+	headerParsed: Bool = false
+	scanPos: I64 = 0
+	bodyStart: I64 = 0
+	status: I64 = 0
+	statusText: String = ""
+	headers: Map[String, String] = [:]
+	lowerHeaders: Map[String, String] = [:]
+	hasContentLen: Bool = false
+	contentLen: I64 = 0
+	isChunked: Bool = false
+	isHttp11: Bool = true
+	noBody: Bool = false
+	chunkOut: List[U8] = []
+	chunkCursor: I64 = 0
+	// 0 = read size line, 1 = read chunk payload + CRLF, 2 = read trailers, 3 = done
+	chunkState: I64 = 0
+	chunkRemain: I64 = 0
+	chunkSkipCrlf: Bool = false
+	trailerBytes: I64 = 0
+}
+
+fun AdvanceHttpResponseChunked(var st: HttpResponseParser, buf: List[U8], protoLabel: String) -> Unit ! S3Error {
+	for st.chunkState != 3 {
+		if st.chunkState == 0 {
+			let crlf = FindCrlfBytes(buf, st.chunkCursor)
+			if crlf < 0 {
+				if buf.Len() - st.chunkCursor > MAX_CHUNK_SIZE_LINE_BYTES {
+					return .Err(S3Error.New(.LimitExceeded, "chunked size line exceeds limit"))
+				}
+				break
+			}
+			let sz = ParseChunkSizeLineSlice(buf.AsSlice(), st.chunkCursor, crlf)
+			if sz < 0 {
+				return .Err(S3Error.New(.Protocol, "invalid chunk size in chunked " + protoLabel + " response"))
+			}
+			if sz > MAX_RESPONSE_BODY_BYTES - st.chunkOut.Len() {
+				return .Err(S3Error.New(.LimitExceeded, protoLabel + " response body exceeds 64 MiB"))
+			}
+			st.chunkCursor = crlf + 2
+			if sz == 0 {
+				st.chunkState = 2
+			} else {
+				st.chunkRemain = sz
+				st.chunkSkipCrlf = true
+				st.chunkState = 1
+			}
+		} else if st.chunkState == 1 {
+			let avail = buf.Len() - st.chunkCursor
+			if st.chunkRemain > 0 {
+				if avail <= 0 {
+					break
+				}
+				let take = if avail < st.chunkRemain {
+					avail
+				} else {
+					st.chunkRemain
+				}
+				st.chunkOut.AppendSlice(buf.AsSlice()[st.chunkCursor..st.chunkCursor + take])
+				st.chunkCursor += take
+				st.chunkRemain -= take
+			}
+			if st.chunkRemain == 0 {
+				if st.chunkSkipCrlf {
+					if buf.Len() - st.chunkCursor < 2 {
+						break
+					}
+					if buf[st.chunkCursor] != b'\r' || buf[st.chunkCursor + 1] != b'\n' {
+						return .Err(S3Error.New(.Protocol, "malformed chunked transfer-encoding (missing chunk trailer CRLF)"))
+					}
+					st.chunkCursor += 2
+					st.chunkSkipCrlf = false
+				}
+				st.chunkState = 0
+			}
+		} else if st.chunkState == 2 {
+			let crlf = FindCrlfBytes(buf, st.chunkCursor)
+			if crlf < 0 {
+				if buf.Len() - st.chunkCursor > MAX_RESPONSE_HEADER_BYTES - st.trailerBytes {
+					return .Err(S3Error.New(.LimitExceeded, protoLabel + " response trailers exceed 64 KiB"))
+				}
+				break
+			}
+			st.trailerBytes += crlf - st.chunkCursor + 2
+			if st.trailerBytes > MAX_RESPONSE_HEADER_BYTES {
+				return .Err(S3Error.New(.LimitExceeded, protoLabel + " response trailers exceed 64 KiB"))
+			}
+			if crlf == st.chunkCursor {
+				st.chunkCursor = crlf + 2
+				st.chunkState = 3
+			} else {
+				st.chunkCursor = crlf + 2
+			}
+		}
+	}
+	.Ok(.())
+}
+
+fun PollHttpResponseParser(
+	var st: HttpResponseParser,
+	buf: List[U8],
+	isHead: Bool,
+	protoLabel: String,
+) -> ?struct(RawHttpResponse, List[U8]) ! S3Error {
+	if !st.headerParsed {
+		let sep = FindCrlfCrlfBytes(buf, st.scanPos)
+		if sep < 0 {
+			if buf.Len() > MAX_RESPONSE_HEADER_BYTES {
+				return .Err(S3Error.New(.LimitExceeded, protoLabel + " response headers exceed 64 KiB"))
+			}
+			st.scanPos = if buf.Len() > 3 { buf.Len() - 3 } else { 0 }
+			return .Ok(.None)
+		}
+		if sep + 4 > MAX_RESPONSE_HEADER_BYTES {
+			return .Err(S3Error.New(.LimitExceeded, protoLabel + " response headers exceed 64 KiB"))
+		}
+		let headInfo = try ParseHttpHeadOnce(SliceBytesToString(buf, 0, sep))
+		st.status = headInfo.0
+		st.statusText = headInfo.1
+		st.headers = headInfo.2
+		st.lowerHeaders = headInfo.3
+		st.isHttp11 = headInfo.5
+		st.headerParsed = true
+		st.bodyStart = sep + 4
+		st.chunkCursor = st.bodyStart
+		if headInfo.4 >= 0 {
+			if headInfo.4 > MAX_RESPONSE_BODY_BYTES {
+				return .Err(S3Error.New(.LimitExceeded, protoLabel + " response body exceeds 64 MiB"))
+			}
+			st.hasContentLen = true
+			st.contentLen = headInfo.4
+		}
+		let te = AsciiToLower(st.lowerHeaders.GetOr("transfer-encoding", ""))
+		if FindSubstringFrom(te, "chunked", 0) >= 0 {
+			st.isChunked = true
+		}
+		if st.hasContentLen && st.isChunked {
+			return .Err(S3Error.New(
+				.Protocol,
+				"conflicting Transfer-Encoding and Content-Length headers in " + protoLabel + " response",
+			))
+		}
+		st.noBody = isHead || st.status == 204 || st.status == 304 || (st.status >= 100 && st.status < 200)
+	}
+
+	let connHdr = st.lowerHeaders.GetOr("connection", "")
+	let canReuse = CanReuseHttpConn(st.isHttp11, connHdr)
+	if st.noBody {
+		let emptyBody: List[U8] = []
+		return .Ok(.Some(.(RawHttpResponse{
+			status: st.status
+			statusText: st.statusText
+			headers: st.headers
+			lowerHeaders: st.lowerHeaders
+			body: emptyBody
+			keepAliveOk: canReuse
+		}, SliceBytesToList(buf, st.bodyStart, buf.Len()))))
+	}
+	if st.isChunked {
+		try AdvanceHttpResponseChunked(var st, buf, protoLabel)
+		if st.chunkState == 3 {
+			return .Ok(.Some(.(RawHttpResponse{
+				status: st.status
+				statusText: st.statusText
+				headers: st.headers
+				lowerHeaders: st.lowerHeaders
+				body: st.chunkOut
+				keepAliveOk: canReuse
+			}, SliceBytesToList(buf, st.chunkCursor, buf.Len()))))
+		}
+		return .Ok(.None)
+	}
+	if st.hasContentLen {
+		if buf.Len() - st.bodyStart >= st.contentLen {
+			let bodyEnd = st.bodyStart + st.contentLen
+			return .Ok(.Some(.(RawHttpResponse{
+				status: st.status
+				statusText: st.statusText
+				headers: st.headers
+				lowerHeaders: st.lowerHeaders
+				body: SliceBytesToList(buf, st.bodyStart, bodyEnd)
+				keepAliveOk: canReuse
+			}, SliceBytesToList(buf, bodyEnd, buf.Len()))))
+		}
+		return .Ok(.None)
+	}
+	if buf.Len() - st.bodyStart > MAX_RESPONSE_BODY_BYTES {
+		return .Err(S3Error.New(.LimitExceeded, protoLabel + " response body exceeds 64 MiB"))
+	}
+	.Ok(.None)
+}
